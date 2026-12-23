@@ -1,0 +1,254 @@
+import asyncio
+import json
+import os
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+from telethon import TelegramClient
+from telegram import Update
+from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
+
+# ========== CONFIGURACIÓN DESDE VARIABLES DE ENTORNO ==========
+API_ID = int(os.environ["TG_API_ID"])
+API_HASH = os.environ["TG_API_HASH"]
+BOT_TOKEN = os.environ["BOT_TOKEN"]
+MY_CHAT_ID = int(os.environ["MY_CHAT_ID"])
+PHONE = os.environ.get("PHONE", "")
+
+SESSION_PATH = os.environ.get("SESSION_PATH", "/data/user_session")
+CONFIG_FILE = os.environ.get("CONFIG_FILE", "/data/bot_config.json")
+CUBA_TZ = ZoneInfo("America/Havana")
+
+DEFAULT_CONFIG = {
+    "auto_reply_text": (
+        "Hola! Soy Lucas, el bot al servicio de manejo de esta cuenta, "
+        "esto es una respuesta automática, el usuario no te puede responder "
+        "por el momento, pero será notificado de tus mensajes, gracias."
+    ),
+    "keywords": [],
+    "reply_enabled": True,
+    "replied_chats": {},
+}
+
+def load_config():
+    try:
+        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return DEFAULT_CONFIG.copy()
+
+def save_config(cfg):
+    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+
+client = TelegramClient(SESSION_PATH, API_ID, API_HASH)
+bot_app = Application.builder().token(BOT_TOKEN).build()
+waiting_for_keywords = set()
+
+# ---------- 08:00: responder privados ----------
+async def daily_private_task():
+    cfg = load_config()
+    now = datetime.now(CUBA_TZ)
+    cutoff = now - timedelta(days=5)
+    reply_text = cfg["auto_reply_text"]
+    replied_map = cfg.setdefault("replied_chats", {})
+    replied = 0
+
+    async for dialog in client.iter_dialogs():
+        if not dialog.is_user or dialog.unread_count == 0:
+            continue
+        msgs = await client.get_messages(dialog.entity, limit=dialog.unread_count)
+        if not msgs:
+            continue
+        oldest = msgs[-1]
+        if oldest.out:
+            continue
+        if oldest.date > cutoff:
+            continue
+
+        chat_id = str(dialog.entity.id)
+        if chat_id in replied_map:
+            latest = await client.get_messages(dialog.entity, limit=1)
+            if not latest or latest[0].out:
+                continue
+
+        try:
+            await client.send_message(dialog.entity, reply_text)
+            replied_map[chat_id] = now.isoformat()
+            replied += 1
+        except Exception as e:
+            print(f"Fallo al responder {dialog.name}: {e}")
+
+    cfg["replied_chats"] = replied_map
+    save_config(cfg)
+    await bot_app.bot.send_message(chat_id=MY_CHAT_ID, text=f"✅ Respondidos {replied} chats.")
+
+# ---------- 00:00: buscar parámetros en el día anterior ----------
+async def keyword_daily_scan():
+    cfg = load_config()
+    kws = cfg.get("keywords", [])
+    if not kws:
+        return
+
+    now = datetime.now(CUBA_TZ)
+    start = (now - timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    end = now.replace(hour=0, minute=0, second=0, microsecond=0)
+
+    results = {k: [] for k in kws}
+
+    async for dialog in client.iter_dialogs():
+        if dialog.is_user:
+            continue
+        async for msg in client.iter_messages(dialog.entity, offset_date=end, reverse=True):
+            if msg.date < start:
+                break
+            if not msg.text:
+                continue
+            text = msg.text.lower()
+            for kw in kws:
+                if kw.lower() in text:
+                    link = (
+                        f"https://t.me/{dialog.entity.username}/{msg.id}"
+                        if dialog.entity.username
+                        else f"https://t.me/c/{dialog.entity.id}/{msg.id}"
+                    )
+                    results[kw].append(link)
+
+    bloques = []
+    for kw in kws:
+        if results[kw]:
+            bloques.append(f'Resultados para "{kw}":\n' + "\n".join(results[kw][:10]))
+
+    if bloques:
+        await bot_app.bot.send_message(MY_CHAT_ID, "\n\n".join(bloques))
+
+# ---------- Comandos ----------
+async def cmd_top10(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_chat.id != MY_CHAT_ID:
+        return
+    now = datetime.now(CUBA_TZ)
+    cutoff = now - timedelta(days=30)
+    unread = []
+    async for dialog in client.iter_dialogs():
+        if not dialog.is_user or dialog.unread_count == 0:
+            continue
+        msgs = await client.get_messages(dialog.entity, limit=dialog.unread_count)
+        if not msgs or msgs[-1].out:
+            continue
+        oldest = msgs[-1]
+        if oldest.date < cutoff:
+            continue
+        unread.append((oldest.date, dialog.name))
+    unread.sort(key=lambda x: x[0])
+    if not unread:
+        await update.message.reply_text("No hay chats privados sin leer (<30 días).")
+        return
+    lines = ["📋 Top 10 (más antiguo primero):"]
+    for dt, name in unread[:10]:
+        lines.append(f"- {name}: {dt.strftime('%Y-%m-%d %H:%M')}")
+    await update.message.reply_text("\n".join(lines))
+
+async def cmd_setkw(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_chat.id != MY_CHAT_ID:
+        return
+    waiting_for_keywords.add(MY_CHAT_ID)
+    await update.message.reply_text(
+        "Envía la lista de parámetros separados por coma.\n"
+        "- Máximo 5 parámetros.\n"
+        "- Ejemplo: pizza, arroz blanco\n"
+        "- Envía /cancelar para salir."
+    )
+
+async def cmd_cancelar(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_chat.id != MY_CHAT_ID:
+        return
+    if MY_CHAT_ID in waiting_for_keywords:
+        waiting_for_keywords.discard(MY_CHAT_ID)
+        await update.message.reply_text("❌ Operación cancelada.")
+    else:
+        await update.message.reply_text("No hay nada que cancelar.")
+
+async def handle_keywords_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_chat.id != MY_CHAT_ID:
+        return
+    if MY_CHAT_ID not in waiting_for_keywords:
+        return
+    if update.message.text.startswith("/"):
+        return
+    raw = update.message.text
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if len(parts) > 5:
+        await update.message.reply_text("❌ Máximo 5 parámetros. Intenta de nuevo o /cancelar.")
+        return
+    if not parts:
+        await update.message.reply_text("❌ No hay parámetros válidos. Intenta de nuevo o /cancelar.")
+        return
+    cfg = load_config()
+    cfg["keywords"] = parts
+    save_config(cfg)
+    waiting_for_keywords.discard(MY_CHAT_ID)
+    await update.message.reply_text("✅ Parámetros actualizados:\n" + "\n".join(f"- {p}" for p in parts))
+
+async def cmd_setreply(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_chat.id != MY_CHAT_ID:
+        return
+    if not context.args:
+        await update.message.reply_text("Uso: /setreply <texto>")
+        return
+    cfg = load_config()
+    cfg["auto_reply_text"] = " ".join(context.args)
+    save_config(cfg)
+    await update.message.reply_text("✅ Respuesta actualizada.")
+
+async def cmd_config(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_chat.id != MY_CHAT_ID:
+        return
+    cfg = load_config()
+    await update.message.reply_text(json.dumps(cfg, ensure_ascii=False, indent=2))
+
+bot_app.add_handler(CommandHandler("top10", cmd_top10))
+bot_app.add_handler(CommandHandler("setkw", cmd_setkw))
+bot_app.add_handler(CommandHandler("cancelar", cmd_cancelar))
+bot_app.add_handler(CommandHandler("setreply", cmd_setreply))
+bot_app.add_handler(CommandHandler("config", cmd_config))
+bot_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_keywords_message))
+
+# ---------- Programador ----------
+async def scheduler():
+    while True:
+        now = datetime.now(CUBA_TZ)
+        next_8 = now.replace(hour=8, minute=0, second=0, microsecond=0)
+        if next_8 <= now:
+            next_8 += timedelta(days=1)
+        next_0 = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        if next_0 <= now:
+            next_0 += timedelta(days=1)
+        target = min(next_8, next_0)
+        await asyncio.sleep((target - now).total_seconds())
+        if target == next_8:
+            await daily_private_task()
+        else:
+            await keyword_daily_scan()
+
+async def main():
+    await client.start(phone=PHONE)
+    print("Telethon conectado.")
+    cfg = load_config()
+    kw_txt = cfg.get("keywords", [])
+    await bot_app.initialize()
+    await bot_app.start()
+    await bot_app.updater.start_polling()
+    await bot_app.bot.send_message(
+        chat_id=MY_CHAT_ID,
+        text=(
+            f"🟢 Bot activo.\n"
+            f"Arrancó: {datetime.now(CUBA_TZ).strftime('%Y-%m-%d %H:%M')} (America/Havana)\n"
+            f"Parámetros: {kw_txt}\n"
+            f"Respuesta automática: {'activada' if cfg.get('reply_enabled', True) else 'desactivada'}\n"
+            f"Texto: {cfg['auto_reply_text'][:80]}..."
+        ),
+    )
+    await scheduler()
+
+if __name__ == "__main__":
+    asyncio.run(main())
