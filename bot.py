@@ -12,6 +12,8 @@ from telethon.sessions import StringSession
 from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
 
+# redeploy trigger
+
 # ========== SERVIDOR HTTP DE HEALTH (para PaaS como Infrlo) ==========
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
