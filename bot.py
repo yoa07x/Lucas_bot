@@ -65,6 +65,7 @@ client = (
 )
 bot_app = Application.builder().token(BOT_TOKEN).build()
 waiting_for_keywords = set()
+waiting_for_reply = set()
 
 # ---------- 08:00: responder privados ----------
 async def daily_private_task():
@@ -172,6 +173,7 @@ async def cmd_top10(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_setkw(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.id != MY_CHAT_ID:
         return
+    waiting_for_reply.discard(MY_CHAT_ID)
     waiting_for_keywords.add(MY_CHAT_ID)
     await update.message.reply_text(
         "Envía la lista de parámetros separados por coma.\n"
@@ -183,14 +185,26 @@ async def cmd_setkw(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_cancelar(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.id != MY_CHAT_ID:
         return
-    if MY_CHAT_ID in waiting_for_keywords:
+    if MY_CHAT_ID in waiting_for_keywords or MY_CHAT_ID in waiting_for_reply:
         waiting_for_keywords.discard(MY_CHAT_ID)
+        waiting_for_reply.discard(MY_CHAT_ID)
         await update.message.reply_text("❌ Operación cancelada.")
     else:
         await update.message.reply_text("No hay nada que cancelar.")
 
 async def handle_keywords_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.id != MY_CHAT_ID:
+        return
+    if MY_CHAT_ID in waiting_for_reply:
+        new_text = update.message.text.strip()
+        if not new_text:
+            await update.message.reply_text("❌ El texto no puede estar vacío. Intenta de nuevo o /cancelar.")
+            return
+        cfg = load_config()
+        cfg["auto_reply_text"] = new_text
+        save_config(cfg)
+        waiting_for_reply.discard(MY_CHAT_ID)
+        await update.message.reply_text("✅ Respuesta actualizada.")
         return
     if MY_CHAT_ID not in waiting_for_keywords:
         return
@@ -213,13 +227,20 @@ async def handle_keywords_message(update: Update, context: ContextTypes.DEFAULT_
 async def cmd_setreply(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.id != MY_CHAT_ID:
         return
-    if not context.args:
-        await update.message.reply_text("Uso: /setreply <texto>")
+    if context.args:
+        waiting_for_reply.discard(MY_CHAT_ID)
+        waiting_for_keywords.discard(MY_CHAT_ID)
+        cfg = load_config()
+        cfg["auto_reply_text"] = " ".join(context.args)
+        save_config(cfg)
+        await update.message.reply_text("✅ Respuesta actualizada.")
         return
-    cfg = load_config()
-    cfg["auto_reply_text"] = " ".join(context.args)
-    save_config(cfg)
-    await update.message.reply_text("✅ Respuesta actualizada.")
+    waiting_for_keywords.discard(MY_CHAT_ID)
+    waiting_for_reply.add(MY_CHAT_ID)
+    await update.message.reply_text(
+        "Envía el nuevo texto de la respuesta automática.\n"
+        "- Envía /cancelar para salir."
+    )
 
 async def cmd_config(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.id != MY_CHAT_ID:
