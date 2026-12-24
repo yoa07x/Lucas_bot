@@ -251,15 +251,10 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     get_user_config(user_id)
     texto = (
-        "👋 Hola. Ya tienes tu propio apartado de configuración, separado del resto de usuarios.\n\n"
-        "Comandos disponibles:\n"
-        "/config - ver tu configuración\n"
-        "/setreply - cambiar la respuesta automática\n"
-        "/setkw - configurar palabras clave\n"
-        "/cancelar - cancelar lo que estés configurando"
+        "Bot de manejo de la cuenta: respuesta automática configurable para todos tus chats privados "
+        "en un período de 5 días y escaneo de palabras clave de forma diaria en todos tus grupos y canales "
+        "con notificación de coincidencias."
     )
-    if user_id == MY_CHAT_ID:
-        texto += "\n/top10 - ver chats privados sin leer"
     await update.message.reply_text(texto)
 
 async def cmd_top10(update: Update, context: ContextTypes.DEFAULT_TYPE):
