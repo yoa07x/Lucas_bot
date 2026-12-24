@@ -256,12 +256,16 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/setkw - configurar palabras clave\n"
         "/cancelar - cancelar lo que estés configurando"
     )
-    texto += "\n/top10 - ver chats privados sin leer (requiere cuenta conectada)"
+    if user_id == MY_CHAT_ID:
+        texto += "\n/top10 - ver chats privados sin leer"
     await update.message.reply_text(texto)
 
 async def cmd_top10(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = get_private_user_id(update)
     if user_id is None:
+        return
+    if user_id != MY_CHAT_ID:
+        await update.message.reply_text("❌ Este comando solo está disponible para el administrador. Contacta con el admin del bot.")
         return
     now = datetime.now(CUBA_TZ)
     cutoff = now - timedelta(days=30)
