@@ -251,7 +251,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     get_user_config(user_id)
     texto = (
-        "👋 Hola. Ya tienes tu propio apartado de configuración, separado del resto de usuarios.\n\n"
+        "Bienvenido a Lucas-bot\n\n"
         "Comandos disponibles:\n"
         "/config - ver tu configuración\n"
         "/setreply - cambiar la respuesta automática\n"
