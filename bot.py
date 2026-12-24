@@ -99,8 +99,9 @@ def get_user_config(user_id):
         users[uid] = default_config()
         _save_users(users)
     # Si el usuario no tiene sesión propia, reutilizar el cliente del dueño.
-    if user_id not in clients and client is not None:
-        clients[user_id] = client
+    if user_id not in clients:
+        if not load_user_session(user_id) and client is not None:
+            clients[user_id] = client
     return users[uid]
 
 def save_config(cfg, user_id=MY_CHAT_ID):
@@ -156,7 +157,7 @@ else:
     client = TelegramClient(SESSION_PATH, API_ID, API_HASH)
 clients[MY_CHAT_ID] = client
 for uid in list(_load_users().keys()):
-    if uid not in clients:
+    if uid not in clients and not load_user_session(uid):
         clients[uid] = client
 
 bot_app = Application.builder().token(BOT_TOKEN).build()
