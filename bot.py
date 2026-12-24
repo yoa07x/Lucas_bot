@@ -123,8 +123,6 @@ def get_private_user_id(update: Update):
 # ---------- Gestión de clientes por usuario ----------
 client = None
 clients = {}
-login_states = {}
-login_pending = {}
 
 def session_file_for(user_id):
     return os.path.join(SESSION_DIR, f"{user_id}.session")
@@ -147,17 +145,6 @@ async def get_user_client(user_id):
     tg = TelegramClient(StringSession(session), API_ID, API_HASH)
     clients[user_id] = tg
     return tg
-
-async def _start_login(user_id, phone):
-    tg = TelegramClient(StringSession(), API_ID, API_HASH)
-    await tg.connect()
-    sent = await tg.send_code_request(phone)
-    login_pending[user_id] = {
-        "phone": phone,
-        "client": tg,
-        "phone_code_hash": sent.phone_code_hash,
-    }
-    login_states[user_id] = "code"
 
 # Cliente principal (dueño)
 if SESSION_STRING:
@@ -281,7 +268,7 @@ async def cmd_top10(update: Update, context: ContextTypes.DEFAULT_TYPE):
     unread = []
     tg = await get_user_client(user_id)
     if tg is None:
-        await update.message.reply_text("❌ Debes conectar tu cuenta primero. Usa /login.")
+        await update.message.reply_text("❌ Debes conectar tu cuenta primero.")
         return
     async for dialog in tg.iter_dialogs():
         if not dialog.is_user or dialog.unread_count == 0:
@@ -331,41 +318,6 @@ async def handle_keywords_message(update: Update, context: ContextTypes.DEFAULT_
     user_id = get_private_user_id(update)
     if user_id is None:
         return
-    # Login por código
-    if user_id in login_states:
-        if login_states[user_id] == "phone":
-            phone = update.message.text.strip()
-            if not phone:
-                await update.message.reply_text("❌ El teléfono no puede estar vacío.")
-                return
-            login_states[user_id] = "code"
-            await _start_login(user_id, phone)
-            await update.message.reply_text(f"Te enviamos un código a {phone}. Envía el código que recibiste en Telegram.")
-            return
-        else:
-            pending = login_pending.get(user_id)
-            if not pending:
-                await update.message.reply_text("No hay un login en curso.")
-                return
-            code = update.message.text.strip()
-            try:
-                await pending["client"].sign_in(phone=pending["phone"], code=code, phone_code_hash=pending["phone_code_hash"])
-            except Exception as e:
-                await update.message.reply_text(f"❌ Código incorrecto: {e}")
-                return
-            session_str = pending["client"].session.save()
-            if not session_str:
-                await update.message.reply_text("❌ No se pudo guardar la sesión.")
-                return
-            os.makedirs(SESSION_DIR, exist_ok=True)
-            with open(session_file_for(user_id), "w", encoding="utf-8") as f:
-                f.write(session_str)
-            tg = TelegramClient(StringSession(session_str), API_ID, API_HASH)
-            clients[user_id] = tg
-            login_states.pop(user_id, None)
-            login_pending.pop(user_id, None)
-            await update.message.reply_text("✅ Conectado. Ya tienes tu propia cuenta. Usa /config para ver tu configuración.")
-            return
     if user_id in waiting_for_reply:
         new_text = update.message.text.strip()
         if not new_text:
@@ -422,20 +374,12 @@ async def cmd_config(update: Update, context: ContextTypes.DEFAULT_TYPE):
     cfg = load_config(user_id)
     await update.message.reply_text(json.dumps(cfg, ensure_ascii=False, indent=2))
 
-async def cmd_login(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = get_private_user_id(update)
-    if user_id is None or user_id == MY_CHAT_ID:
-        return
-    login_states[user_id] = "phone"
-    await update.message.reply_text("Envía tu número de teléfono con el código del país (ej. +53 5551234567).")
-
 bot_app.add_handler(CommandHandler("start", cmd_start))
 bot_app.add_handler(CommandHandler("top10", cmd_top10))
 bot_app.add_handler(CommandHandler("setkw", cmd_setkw))
 bot_app.add_handler(CommandHandler("cancelar", cmd_cancelar))
 bot_app.add_handler(CommandHandler("setreply", cmd_setreply))
 bot_app.add_handler(CommandHandler("config", cmd_config))
-bot_app.add_handler(CommandHandler("login", cmd_login))
 bot_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_keywords_message))
 
 # ---------- Programador ----------
