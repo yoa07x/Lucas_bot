@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from zoneinfo import ZoneInfo
 
 from telethon import TelegramClient
+from telethon.sessions import StringSession
 from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
 
@@ -19,7 +20,8 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.wfile.write(b"OK")
 
 def run_health_server():
-    server = HTTPServer(("0.0.0.0", 5000), HealthHandler)
+    port = int(os.environ.get("PORT", "5000"))
+    server = HTTPServer(("0.0.0.0", port), HealthHandler)
     server.serve_forever()
 
 # ========== CONFIGURACIÓN DESDE VARIABLES DE ENTORNO ==========
@@ -29,6 +31,7 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 MY_CHAT_ID = int(os.environ["MY_CHAT_ID"])
 PHONE = os.environ.get("PHONE", "")
 
+SESSION_STRING = os.environ.get("TG_SESSION", "").strip()
 SESSION_PATH = os.environ.get("SESSION_PATH", "/data/user_session")
 CONFIG_FILE = os.environ.get("CONFIG_FILE", "/data/bot_config.json")
 CUBA_TZ = ZoneInfo("America/Havana")
@@ -55,7 +58,11 @@ def save_config(cfg):
     with open(CONFIG_FILE, "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
 
-client = TelegramClient(SESSION_PATH, API_ID, API_HASH)
+client = (
+    TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
+    if SESSION_STRING
+    else TelegramClient(SESSION_PATH, API_ID, API_HASH)
+)
 bot_app = Application.builder().token(BOT_TOKEN).build()
 waiting_for_keywords = set()
 
@@ -246,7 +253,12 @@ async def scheduler():
 
 async def main():
     threading.Thread(target=run_health_server, daemon=True).start()
-    await client.start(phone=PHONE)
+    if SESSION_STRING:
+        await client.connect()
+        if not await client.is_user_authorized():
+            raise RuntimeError("La sesión de Telegram (TG_SESSION) no es válida o expiró.")
+    else:
+        await client.start(phone=PHONE)
     print("Telethon conectado.")
     cfg = load_config()
     kw_txt = cfg.get("keywords", [])
