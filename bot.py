@@ -251,7 +251,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     get_user_config(user_id)
     texto = (
-        "Bot de manejo de la cuenta: respuesta automática configurable para todos tus chats privados "
+        "Lucas-Bot: Bot de manejo de la cuenta: respuesta automática configurable para todos tus chats privados "
         "en un período de 5 días y escaneo de palabras clave de forma diaria en todos tus grupos y canales "
         "con notificación de coincidencias."
     )
