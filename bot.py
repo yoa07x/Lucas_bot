@@ -420,6 +420,13 @@ async def main():
     await bot_app.initialize()
     await bot_app.start()
     await bot_app.updater.start_polling()
+    await bot_app.bot.set_my_commands([
+        ("start", "Start"),
+        ("config", "View your config"),
+        ("setreply", "Change auto reply text"),
+        ("setkw", "Set keywords"),
+        ("cancelar", "Cancel"),
+    ])
     await bot_app.bot.send_message(
         chat_id=MY_CHAT_ID,
         text=(
