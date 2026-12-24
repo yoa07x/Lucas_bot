@@ -1,12 +1,26 @@
 import asyncio
 import json
 import os
+import threading
 from datetime import datetime, timedelta
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from zoneinfo import ZoneInfo
 
 from telethon import TelegramClient
 from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
+
+# ========== SERVIDOR HTTP DE HEALTH (para PaaS como Infrlo) ==========
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.end_headers()
+        self.wfile.write(b"OK")
+
+def run_health_server():
+    server = HTTPServer(("0.0.0.0", 5000), HealthHandler)
+    server.serve_forever()
 
 # ========== CONFIGURACIÓN DESDE VARIABLES DE ENTORNO ==========
 API_ID = int(os.environ["TG_API_ID"])
@@ -231,6 +245,7 @@ async def scheduler():
             await keyword_daily_scan()
 
 async def main():
+    threading.Thread(target=run_health_server, daemon=True).start()
     await client.start(phone=PHONE)
     print("Telethon conectado.")
     cfg = load_config()
