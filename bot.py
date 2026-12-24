@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import json
 import os
 import threading
@@ -47,16 +48,75 @@ DEFAULT_CONFIG = {
     "replied_chats": {},
 }
 
-def load_config():
+def default_config():
+    return copy.deepcopy(DEFAULT_CONFIG)
+
+def _normalize_user_config(cfg):
+    base = default_config()
+    if isinstance(cfg, dict):
+        for key, value in cfg.items():
+            base[key] = copy.deepcopy(value)
+    if not isinstance(base.get("keywords"), list):
+        base["keywords"] = []
+    if not isinstance(base.get("replied_chats"), dict):
+        base["replied_chats"] = {}
+    return base
+
+def _load_users():
     try:
         with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except FileNotFoundError:
-        return DEFAULT_CONFIG.copy()
+            data = json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        data = {}
+    if isinstance(data, dict) and isinstance(data.get("users"), dict):
+        users = data["users"]
+    elif isinstance(data, dict) and data:
+        # Formato antiguo de un solo usuario: migrarlo al dueño.
+        users = {str(MY_CHAT_ID): data}
+    else:
+        users = {}
+    return {
+        str(uid): _normalize_user_config(cfg)
+        for uid, cfg in users.items()
+        if isinstance(cfg, dict)
+    }
 
-def save_config(cfg):
-    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
+def _save_users(users):
+    directory = os.path.dirname(CONFIG_FILE)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    tmp = CONFIG_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"users": users}, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, CONFIG_FILE)
+
+def get_user_config(user_id):
+    users = _load_users()
+    uid = str(user_id)
+    if uid not in users:
+        users[uid] = default_config()
+        _save_users(users)
+    return users[uid]
+
+def save_config(cfg, user_id=MY_CHAT_ID):
+    users = _load_users()
+    users[str(user_id)] = _normalize_user_config(cfg)
+    _save_users(users)
+
+def load_config(user_id=MY_CHAT_ID):
+    return get_user_config(user_id)
+
+def update_user_config(user_id, mutate):
+    cfg = get_user_config(user_id)
+    mutate(cfg)
+    save_config(cfg, user_id)
+    return cfg
+
+def get_private_user_id(update: Update):
+    chat = update.effective_chat
+    if chat is None or chat.type != "private":
+        return None
+    return chat.id
 
 client = (
     TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
@@ -69,11 +129,12 @@ waiting_for_reply = set()
 
 # ---------- 08:00: responder privados ----------
 async def daily_private_task():
-    cfg = load_config()
+    cfg = load_config(MY_CHAT_ID)
     now = datetime.now(CUBA_TZ)
     cutoff = now - timedelta(days=5)
     reply_text = cfg["auto_reply_text"]
     replied_map = cfg.setdefault("replied_chats", {})
+    added = {}
     replied = 0
 
     async for dialog in client.iter_dialogs():
@@ -96,18 +157,21 @@ async def daily_private_task():
 
         try:
             await client.send_message(dialog.entity, reply_text)
-            replied_map[chat_id] = now.isoformat()
+            added[chat_id] = now.isoformat()
+            replied_map[chat_id] = added[chat_id]
             replied += 1
         except Exception as e:
             print(f"Fallo al responder {dialog.name}: {e}")
 
-    cfg["replied_chats"] = replied_map
-    save_config(cfg)
+    if added:
+        def _save_replied(current):
+            current.setdefault("replied_chats", {}).update(added)
+        update_user_config(MY_CHAT_ID, _save_replied)
     await bot_app.bot.send_message(chat_id=MY_CHAT_ID, text=f"✅ Respondidos {replied} chats.")
 
 # ---------- 00:00: buscar parámetros en el día anterior ----------
 async def keyword_daily_scan():
-    cfg = load_config()
+    cfg = load_config(MY_CHAT_ID)
     kws = cfg.get("keywords", [])
     if not kws:
         return
@@ -145,8 +209,29 @@ async def keyword_daily_scan():
         await bot_app.bot.send_message(MY_CHAT_ID, "\n\n".join(bloques))
 
 # ---------- Comandos ----------
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = get_private_user_id(update)
+    if user_id is None:
+        return
+    get_user_config(user_id)
+    texto = (
+        "👋 Hola. Ya tienes tu propio apartado de configuración, separado del resto de usuarios.\n\n"
+        "Comandos disponibles:\n"
+        "/config - ver tu configuración\n"
+        "/setreply - cambiar la respuesta automática\n"
+        "/setkw - configurar palabras clave\n"
+        "/cancelar - cancelar lo que estés configurando"
+    )
+    if user_id == MY_CHAT_ID:
+        texto += "\n/top10 - ver chats privados sin leer"
+    await update.message.reply_text(texto)
+
 async def cmd_top10(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_chat.id != MY_CHAT_ID:
+    user_id = get_private_user_id(update)
+    if user_id is None:
+        return
+    if user_id != MY_CHAT_ID:
+        await update.message.reply_text("❌ /top10 solo está disponible para el administrador del bot.")
         return
     now = datetime.now(CUBA_TZ)
     cutoff = now - timedelta(days=30)
@@ -171,10 +256,12 @@ async def cmd_top10(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("\n".join(lines))
 
 async def cmd_setkw(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_chat.id != MY_CHAT_ID:
+    user_id = get_private_user_id(update)
+    if user_id is None:
         return
-    waiting_for_reply.discard(MY_CHAT_ID)
-    waiting_for_keywords.add(MY_CHAT_ID)
+    get_user_config(user_id)
+    waiting_for_reply.discard(user_id)
+    waiting_for_keywords.add(user_id)
     await update.message.reply_text(
         "Envía la lista de parámetros separados por coma.\n"
         "- Máximo 5 parámetros.\n"
@@ -183,30 +270,32 @@ async def cmd_setkw(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 async def cmd_cancelar(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_chat.id != MY_CHAT_ID:
+    user_id = get_private_user_id(update)
+    if user_id is None:
         return
-    if MY_CHAT_ID in waiting_for_keywords or MY_CHAT_ID in waiting_for_reply:
-        waiting_for_keywords.discard(MY_CHAT_ID)
-        waiting_for_reply.discard(MY_CHAT_ID)
+    if user_id in waiting_for_keywords or user_id in waiting_for_reply:
+        waiting_for_keywords.discard(user_id)
+        waiting_for_reply.discard(user_id)
         await update.message.reply_text("❌ Operación cancelada.")
     else:
         await update.message.reply_text("No hay nada que cancelar.")
 
 async def handle_keywords_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_chat.id != MY_CHAT_ID:
+    user_id = get_private_user_id(update)
+    if user_id is None:
         return
-    if MY_CHAT_ID in waiting_for_reply:
+    if user_id in waiting_for_reply:
         new_text = update.message.text.strip()
         if not new_text:
             await update.message.reply_text("❌ El texto no puede estar vacío. Intenta de nuevo o /cancelar.")
             return
-        cfg = load_config()
+        cfg = load_config(user_id)
         cfg["auto_reply_text"] = new_text
-        save_config(cfg)
-        waiting_for_reply.discard(MY_CHAT_ID)
+        save_config(cfg, user_id)
+        waiting_for_reply.discard(user_id)
         await update.message.reply_text("✅ Respuesta actualizada.")
         return
-    if MY_CHAT_ID not in waiting_for_keywords:
+    if user_id not in waiting_for_keywords:
         return
     if update.message.text.startswith("/"):
         return
@@ -218,36 +307,40 @@ async def handle_keywords_message(update: Update, context: ContextTypes.DEFAULT_
     if not parts:
         await update.message.reply_text("❌ No hay parámetros válidos. Intenta de nuevo o /cancelar.")
         return
-    cfg = load_config()
+    cfg = load_config(user_id)
     cfg["keywords"] = parts
-    save_config(cfg)
-    waiting_for_keywords.discard(MY_CHAT_ID)
+    save_config(cfg, user_id)
+    waiting_for_keywords.discard(user_id)
     await update.message.reply_text("✅ Parámetros actualizados:\n" + "\n".join(f"- {p}" for p in parts))
 
 async def cmd_setreply(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_chat.id != MY_CHAT_ID:
+    user_id = get_private_user_id(update)
+    if user_id is None:
         return
+    get_user_config(user_id)
     if context.args:
-        waiting_for_reply.discard(MY_CHAT_ID)
-        waiting_for_keywords.discard(MY_CHAT_ID)
-        cfg = load_config()
+        waiting_for_reply.discard(user_id)
+        waiting_for_keywords.discard(user_id)
+        cfg = load_config(user_id)
         cfg["auto_reply_text"] = " ".join(context.args)
-        save_config(cfg)
+        save_config(cfg, user_id)
         await update.message.reply_text("✅ Respuesta actualizada.")
         return
-    waiting_for_keywords.discard(MY_CHAT_ID)
-    waiting_for_reply.add(MY_CHAT_ID)
+    waiting_for_keywords.discard(user_id)
+    waiting_for_reply.add(user_id)
     await update.message.reply_text(
         "Envía el nuevo texto de la respuesta automática.\n"
         "- Envía /cancelar para salir."
     )
 
 async def cmd_config(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_chat.id != MY_CHAT_ID:
+    user_id = get_private_user_id(update)
+    if user_id is None:
         return
-    cfg = load_config()
+    cfg = load_config(user_id)
     await update.message.reply_text(json.dumps(cfg, ensure_ascii=False, indent=2))
 
+bot_app.add_handler(CommandHandler("start", cmd_start))
 bot_app.add_handler(CommandHandler("top10", cmd_top10))
 bot_app.add_handler(CommandHandler("setkw", cmd_setkw))
 bot_app.add_handler(CommandHandler("cancelar", cmd_cancelar))
@@ -281,7 +374,7 @@ async def main():
     else:
         await client.start(phone=PHONE)
     print("Telethon conectado.")
-    cfg = load_config()
+    cfg = load_config(MY_CHAT_ID)
     kw_txt = cfg.get("keywords", [])
     await bot_app.initialize()
     await bot_app.start()
