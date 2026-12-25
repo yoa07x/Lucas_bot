@@ -8,8 +8,9 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from zoneinfo import ZoneInfo
 
 from telethon import TelegramClient
+from telethon.errors import SessionPasswordNeededError
 from telethon.sessions import StringSession
-from telegram import Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
 
 # redeploy trigger
@@ -143,15 +144,46 @@ def load_user_session(user_id):
     with open(path, "r", encoding="utf-8") as f:
         return f.read().strip()
 
+def save_user_session(user_id, session_str):
+    # No sobrescribir una sesión ya guardada (evita duplicados).
+    if load_user_session(user_id):
+        return False
+    os.makedirs(SESSION_DIR, exist_ok=True)
+    path = session_file_for(user_id)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(session_str)
+    os.replace(tmp, path)
+    return True
+
 async def get_user_client(user_id):
     if user_id in clients:
-        return clients[user_id]
+        tg = clients[user_id]
+        try:
+            if hasattr(tg, "is_connected") and not tg.is_connected():
+                await tg.connect()
+        except Exception:
+            pass
+        return tg
     if user_id == MY_CHAT_ID and client is not None:
+        clients[MY_CHAT_ID] = client
         return client
     session = load_user_session(user_id)
     if not session:
         return None
     tg = TelegramClient(StringSession(session), API_ID, API_HASH)
+    try:
+        await tg.connect()
+        if not await tg.is_user_authorized():
+            await tg.disconnect()
+            return None
+    except Exception as e:
+        print(f"Fallo al conectar la sesión de {user_id}: {e}")
+        try:
+            await tg.disconnect()
+        except Exception:
+            pass
+        return None
     clients[user_id] = tg
     return tg
 
@@ -166,9 +198,123 @@ bot_app = Application.builder().token(BOT_TOKEN).build()
 waiting_for_keywords = set()
 waiting_for_reply = set()
 
+# ---------- Conexión de cuentas de otros usuarios por QR / enlace ----------
+QR_LOGIN_TIMEOUT = 300
+qr_login_tasks = {}
+
+async def _finish_qr_message(user_id, login_message, text):
+    bot = bot_app.bot
+    if login_message is not None:
+        try:
+            await bot.delete_message(chat_id=user_id, message_id=login_message.message_id)
+        except Exception:
+            pass
+    if text:
+        try:
+            await bot.send_message(chat_id=user_id, text=text)
+        except Exception as e:
+            print(f"Fallo al notificar a {user_id}: {e}")
+
+async def qr_login_flow(user_id):
+    bot = bot_app.bot
+    tg = TelegramClient(StringSession(), API_ID, API_HASH)
+    login_message = None
+    keep_client = False
+    final_text = None
+    try:
+        await tg.connect()
+        qr = await tg.qr_login()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + QR_LOGIN_TIMEOUT
+        while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise asyncio.TimeoutError
+            keyboard = InlineKeyboardMarkup([[
+                InlineKeyboardButton("🔐 Conectar mi cuenta de Telegram", url=qr.url)
+            ]])
+            texto = (
+                "🔐 Conecta tu cuenta de Telegram para activar la respuesta automática "
+                "y el escaneo de palabras clave.\n\n"
+                "1. Pulsa el botón de abajo (o copia y abre el enlace en tu teléfono).\n"
+                "2. Confirma el inicio de sesión en Telegram.\n\n"
+                f"{qr.url}\n\n"
+                "El enlace se renueva solo si caduca. Envía /cancelar para cancelar."
+            )
+            if login_message is None:
+                login_message = await bot.send_message(
+                    chat_id=user_id, text=texto, reply_markup=keyboard
+                )
+            else:
+                await bot.edit_message_text(
+                    chat_id=user_id,
+                    message_id=login_message.message_id,
+                    text=texto,
+                    reply_markup=keyboard,
+                )
+            expires = qr.expires
+            if expires.tzinfo is None:
+                expires = expires.replace(tzinfo=timezone.utc)
+            expires_in = (expires - datetime.now(timezone.utc)).total_seconds()
+            wait_timeout = max(1.0, min(remaining, expires_in))
+            try:
+                user = await qr.wait(timeout=wait_timeout)
+                break
+            except asyncio.TimeoutError:
+                if loop.time() >= deadline:
+                    raise
+                await qr.recreate()
+
+        if user is None or int(user.id) != int(user_id):
+            final_text = (
+                "❌ La cuenta confirmada no coincide con tu cuenta de Telegram. "
+                "No se guardó ninguna sesión."
+            )
+            try:
+                await tg.log_out()
+            except Exception:
+                pass
+        else:
+            session_str = tg.session.save()
+            if not save_user_session(user_id, session_str):
+                final_text = "ℹ️ Ya tenías una cuenta conectada. No se guardaron datos duplicados."
+                try:
+                    await tg.log_out()
+                except Exception:
+                    pass
+            else:
+                clients[user_id] = tg
+                keep_client = True
+                final_text = (
+                    "✅ Cuenta conectada correctamente. Ya puedes usar la respuesta automática "
+                    "y el escaneo de palabras clave."
+                )
+    except asyncio.CancelledError:
+        raise
+    except SessionPasswordNeededError:
+        final_text = (
+            "❌ Tu cuenta tiene verificación en dos pasos (2FA). "
+            "No se puede completar la conexión automática."
+        )
+    except asyncio.TimeoutError:
+        final_text = "⌛ El tiempo para conectar la cuenta expiró. Envía /start para intentarlo de nuevo."
+    except Exception as e:
+        print(f"Fallo en el login QR de {user_id}: {e}")
+        final_text = "❌ No se pudo conectar la cuenta. Intenta de nuevo con /start."
+    finally:
+        if not keep_client:
+            try:
+                await tg.disconnect()
+            except Exception:
+                pass
+        await _finish_qr_message(user_id, login_message, final_text)
+        qr_login_tasks.pop(user_id, None)
+
 # ---------- 08:00: responder privados (por usuario) ----------
 async def daily_private_task(user_id):
     cfg = load_config(user_id)
+    if not cfg.get("reply_enabled", True):
+        return
     now = datetime.now(CUBA_TZ)
     cutoff = now - timedelta(days=5)
     reply_text = cfg["auto_reply_text"]
@@ -181,23 +327,27 @@ async def daily_private_task(user_id):
     async for dialog in tg.iter_dialogs():
         if not dialog.is_user or dialog.unread_count == 0:
             continue
-        msgs = await tg.get_messages(dialog.entity, limit=dialog.unread_count)
-        if not msgs:
+        entity = dialog.entity
+        # No responder a bots, a mensajes guardados ni a cuentas de servicio.
+        if getattr(entity, "bot", False) or getattr(entity, "is_self", False):
             continue
-        oldest = msgs[-1]
-        if oldest.out:
-            continue
-        if to_cuba_tz(oldest.date) > cutoff:
-            continue
-
-        chat_id = str(dialog.entity.id)
-        if chat_id in replied_map:
-            latest = await tg.get_messages(dialog.entity, limit=1)
-            if not latest or latest[0].out:
+        try:
+            msgs = await tg.get_messages(entity, limit=dialog.unread_count)
+            if not msgs:
+                continue
+            oldest = msgs[-1]
+            if oldest.out:
+                continue
+            if to_cuba_tz(oldest.date) > cutoff:
                 continue
 
-        try:
-            await tg.send_message(dialog.entity, reply_text)
+            chat_id = str(entity.id)
+            if chat_id in replied_map:
+                latest = await tg.get_messages(entity, limit=1)
+                if not latest or latest[0].out:
+                    continue
+
+            await tg.send_message(entity, reply_text)
             added[chat_id] = now.isoformat()
             replied_map[chat_id] = added[chat_id]
             replied += 1
@@ -208,7 +358,10 @@ async def daily_private_task(user_id):
         def _save_replied(current):
             current.setdefault("replied_chats", {}).update(added)
         update_user_config(user_id, _save_replied)
-    await bot_app.bot.send_message(chat_id=user_id, text=f"✅ Respondidos {replied} chats.")
+    try:
+        await bot_app.bot.send_message(chat_id=user_id, text=f"✅ Respondidos {replied} chats.")
+    except Exception as e:
+        print(f"Fallo al notificar a {user_id}: {e}")
 
 # ---------- 00:00: buscar parámetros en el día anterior (por usuario) ----------
 async def keyword_daily_scan(user_id):
@@ -273,6 +426,18 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if user_id == MY_CHAT_ID:
         texto += "\n/top10 - ver chats privados sin leer"
     await update.message.reply_text(texto)
+    if user_id == MY_CHAT_ID:
+        return
+    # Si ya tiene sesión guardada, no se inicia otro login ni se duplican datos.
+    if load_user_session(user_id) or user_id in clients:
+        return
+    tarea = qr_login_tasks.get(user_id)
+    if tarea is not None and not tarea.done():
+        await update.message.reply_text(
+            "⏳ Ya hay una conexión en curso en este chat. Revisa el mensaje anterior o envía /cancelar."
+        )
+        return
+    qr_login_tasks[user_id] = asyncio.create_task(qr_login_flow(user_id))
 
 async def cmd_top10(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = get_private_user_id(update)
@@ -326,9 +491,16 @@ async def cmd_cancelar(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = get_private_user_id(update)
     if user_id is None:
         return
-    if user_id in waiting_for_keywords or user_id in waiting_for_reply:
+    tarea = qr_login_tasks.get(user_id)
+    if (
+        user_id in waiting_for_keywords
+        or user_id in waiting_for_reply
+        or (tarea is not None and not tarea.done())
+    ):
         waiting_for_keywords.discard(user_id)
         waiting_for_reply.discard(user_id)
+        if tarea is not None and not tarea.done():
+            tarea.cancel()
         await update.message.reply_text("❌ Operación cancelada.")
     else:
         await update.message.reply_text("No hay nada que cancelar.")
