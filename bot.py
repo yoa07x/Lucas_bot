@@ -228,20 +228,25 @@ async def keyword_daily_scan(user_id):
     async for dialog in tg.iter_dialogs():
         if dialog.is_user:
             continue
-        async for msg in tg.iter_messages(dialog.entity, offset_date=end, reverse=True):
-            if to_cuba_tz(msg.date) < start:
-                break
-            if not msg.text:
-                continue
-            text = msg.text.lower()
-            for kw in kws:
-                if kw.lower() in text:
-                    link = (
-                        f"https://t.me/{dialog.entity.username}/{msg.id}"
-                        if dialog.entity.username
-                        else f"https://t.me/c/{dialog.entity.id}/{msg.id}"
-                    )
-                    results[kw].append(link)
+        try:
+            # offset_date=end sin reverse: mensajes anteriores a las 00:00 de hoy,
+            # del más reciente al más antiguo; se corta al llegar al inicio de ayer.
+            async for msg in tg.iter_messages(dialog.entity, offset_date=end):
+                if to_cuba_tz(msg.date) < start:
+                    break
+                if not msg.text:
+                    continue
+                text = msg.text.lower()
+                for kw in kws:
+                    if kw.lower() in text:
+                        link = (
+                            f"https://t.me/{dialog.entity.username}/{msg.id}"
+                            if dialog.entity.username
+                            else f"https://t.me/c/{dialog.entity.id}/{msg.id}"
+                        )
+                        results[kw].append(link)
+        except Exception as e:
+            print(f"Fallo al escanear {dialog.name}: {e}")
 
     bloques = []
     for kw in kws:
@@ -415,11 +420,18 @@ async def scheduler():
             next_0 += timedelta(days=1)
         target = min(next_8, next_0)
         await asyncio.sleep((target - now).total_seconds())
-        for uid in list(clients.keys()):
-            if target == next_8:
-                await daily_private_task(uid)
-            elif target == next_0:
-                await keyword_daily_scan(uid)
+        users = _load_users()
+        uids = [int(u) for u in users.keys() if str(u).lstrip("-").isdigit()]
+        if MY_CHAT_ID not in uids:
+            uids.append(MY_CHAT_ID)
+        for uid in uids:
+            try:
+                if target == next_8:
+                    await daily_private_task(uid)
+                elif target == next_0:
+                    await keyword_daily_scan(uid)
+            except Exception as e:
+                print(f"Fallo en la tarea programada de {uid}: {e}")
 
 async def main():
     threading.Thread(target=run_health_server, daemon=True).start()
