@@ -421,10 +421,9 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/config - ver tu configuración\n"
         "/setreply - cambiar la respuesta automática\n"
         "/setkw - configurar palabras clave\n"
+        "/top10 - ver chats privados sin leer\n"
         "/cancelar - cancelar lo que estés configurando"
     )
-    if user_id == MY_CHAT_ID:
-        texto += "\n/top10 - ver chats privados sin leer"
     await update.message.reply_text(texto)
     if user_id == MY_CHAT_ID:
         return
@@ -443,27 +442,32 @@ async def cmd_top10(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = get_private_user_id(update)
     if user_id is None:
         return
-    if user_id != MY_CHAT_ID:
-        await update.message.reply_text("❌ Este comando solo está disponible para el administrador. Contacta con el admin del bot.")
-        return
     now = datetime.now(CUBA_TZ)
     cutoff = now - timedelta(days=30)
     unread = []
     tg = await get_user_client(user_id)
     if tg is None:
-        await update.message.reply_text("❌ Debes conectar tu cuenta primero.")
+        await update.message.reply_text(
+            "❌ Debes conectar tu cuenta primero. Envía /start para conectar tu cuenta de Telegram."
+        )
         return
     async for dialog in tg.iter_dialogs():
         if not dialog.is_user or dialog.unread_count == 0:
             continue
-        msgs = await tg.get_messages(dialog.entity, limit=dialog.unread_count)
-        if not msgs or msgs[-1].out:
+        entity = dialog.entity
+        if getattr(entity, "bot", False) or getattr(entity, "is_self", False):
             continue
-        oldest = msgs[-1]
-        oldest_dt = to_cuba_tz(oldest.date)
-        if oldest_dt < cutoff:
-            continue
-        unread.append((oldest_dt, dialog.name))
+        try:
+            msgs = await tg.get_messages(entity, limit=dialog.unread_count)
+            if not msgs or msgs[-1].out:
+                continue
+            oldest = msgs[-1]
+            oldest_dt = to_cuba_tz(oldest.date)
+            if oldest_dt < cutoff:
+                continue
+            unread.append((oldest_dt, dialog.name))
+        except Exception as e:
+            print(f"Fallo al revisar {dialog.name}: {e}")
     unread.sort(key=lambda x: x[0])
     if not unread:
         await update.message.reply_text("No hay chats privados sin leer (<30 días).")
@@ -623,6 +627,7 @@ async def main():
         ("config", "Ver tu configuración"),
         ("setreply", "Cambiar el texto de la respuesta automática"),
         ("setkw", "Configurar palabras clave"),
+        ("top10", "Ver tus chats privados sin leer"),
     ])
     await bot_app.bot.send_message(
         chat_id=MY_CHAT_ID,
