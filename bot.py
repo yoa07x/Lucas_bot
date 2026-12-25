@@ -3,7 +3,7 @@ import copy
 import json
 import os
 import threading
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from zoneinfo import ZoneInfo
 
@@ -39,6 +39,13 @@ SESSION_PATH = os.environ.get("SESSION_PATH", "/data/user_session")
 CONFIG_FILE = os.environ.get("CONFIG_FILE", "/data/bot_config.json")
 SESSION_DIR = os.environ.get("SESSION_DIR", "/data/user_sessions")
 CUBA_TZ = ZoneInfo("America/Havana")
+
+def to_cuba_tz(dt):
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(CUBA_TZ)
 
 DEFAULT_CONFIG = {
     "auto_reply_text": (
@@ -180,7 +187,7 @@ async def daily_private_task(user_id):
         oldest = msgs[-1]
         if oldest.out:
             continue
-        if oldest.date > cutoff:
+        if to_cuba_tz(oldest.date) > cutoff:
             continue
 
         chat_id = str(dialog.entity.id)
@@ -222,7 +229,7 @@ async def keyword_daily_scan(user_id):
         if dialog.is_user:
             continue
         async for msg in tg.iter_messages(dialog.entity, offset_date=end, reverse=True):
-            if msg.date < start:
+            if to_cuba_tz(msg.date) < start:
                 break
             if not msg.text:
                 continue
@@ -283,9 +290,10 @@ async def cmd_top10(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not msgs or msgs[-1].out:
             continue
         oldest = msgs[-1]
-        if oldest.date < cutoff:
+        oldest_dt = to_cuba_tz(oldest.date)
+        if oldest_dt < cutoff:
             continue
-        unread.append((oldest.date, dialog.name))
+        unread.append((oldest_dt, dialog.name))
     unread.sort(key=lambda x: x[0])
     if not unread:
         await update.message.reply_text("No hay chats privados sin leer (<30 días).")
@@ -378,7 +386,14 @@ async def cmd_config(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if user_id is None:
         return
     cfg = load_config(user_id)
-    await update.message.reply_text(json.dumps(cfg, ensure_ascii=False, indent=2))
+    kws = cfg.get("keywords", [])
+    kw_txt = "\n".join(f"- {k}" for k in kws) if kws else "ninguno"
+    texto = (
+        "⚙️ Tu configuración\n\n"
+        f"Respuesta automática:\n{cfg.get('auto_reply_text', '')}\n\n"
+        f"Parámetros de búsqueda:\n{kw_txt}"
+    )
+    await update.message.reply_text(texto)
 
 bot_app.add_handler(CommandHandler("start", cmd_start))
 bot_app.add_handler(CommandHandler("top10", cmd_top10))
