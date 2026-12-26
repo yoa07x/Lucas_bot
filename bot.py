@@ -59,6 +59,7 @@ DEFAULT_CONFIG = {
     "keywords": [],
     "reply_enabled": True,
     "replied_chats": {},
+    "initial_test_done": False,
 }
 
 # Config por usuario
@@ -199,6 +200,8 @@ clients[MY_CHAT_ID] = client
 bot_app = Application.builder().token(BOT_TOKEN).build()
 waiting_for_keywords = set()
 waiting_for_reply = set()
+instruction_messages = {}
+initial_test_running = set()
 
 # ---------- Conexión de cuentas de otros usuarios por QR / enlace ----------
 QR_LOGIN_TIMEOUT = 300
@@ -331,6 +334,8 @@ async def qr_login_flow(user_id):
                 pass
         await _finish_qr_message(user_id, login_message, final_text, info_message)
         qr_login_tasks.pop(user_id, None)
+        if keep_client and user_id != MY_CHAT_ID:
+            asyncio.create_task(run_initial_test(user_id))
 
 # ---------- 08:00: responder privados (por usuario) ----------
 async def daily_private_task(user_id):
@@ -457,7 +462,57 @@ async def keyword_daily_scan(user_id, end=None):
             parte += "\n" + link
         await bot_app.bot.send_message(chat_id=user_id, text=parte)
 
+# ---------- Prueba automática inicial (una vez por usuario no-admin) ----------
+async def run_initial_test(user_id):
+    if user_id == MY_CHAT_ID or user_id in initial_test_running:
+        return
+    cfg = load_config(user_id)
+    if cfg.get("initial_test_done", False):
+        return
+    if not load_user_session(user_id) and user_id not in clients:
+        return
+    initial_test_running.add(user_id)
+    try:
+        tg = await get_user_client(user_id)
+        if tg is None:
+            return
+
+        def _mark_done(current):
+            current["initial_test_done"] = True
+
+        update_user_config(user_id, _mark_done)
+        run_at = datetime.now(CUBA_TZ)
+        try:
+            await daily_private_task(user_id)
+            await keyword_daily_scan(user_id, end=run_at)
+        except Exception as e:
+            print(f"Fallo en la prueba inicial de {user_id}: {e}")
+    finally:
+        initial_test_running.discard(user_id)
+
 # ---------- Comandos ----------
+async def _pending_login_guard(update, user_id):
+    tarea = qr_login_tasks.get(user_id)
+    if tarea is not None and not tarea.done():
+        await update.message.reply_text(
+            "⏳ Primero completa la conexión de tu cuenta escaneando el código QR "
+            "o envía /cancelar."
+        )
+        return True
+    return False
+
+async def _delete_instruction_message(user_id):
+    msg = instruction_messages.pop(user_id, None)
+    if msg is None:
+        return
+    bot = getattr(bot_app, "bot", None)
+    if bot is None:
+        return
+    try:
+        await bot.delete_message(chat_id=user_id, message_id=msg.message_id)
+    except Exception:
+        pass
+
 async def cmd_test(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = get_private_user_id(update)
     if user_id is None:
@@ -489,7 +544,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/cancelar - cancelar lo que estés configurando",
     ]
     if user_id == MY_CHAT_ID:
-        comandos.append("/test - probar ahora todas las funciones (solo admin)")
+        comandos.append("/test - probar ahora todas las funciones")
     texto = (
         "Bienvenido a Lucas-bot\n\n"
         "Comandos disponibles:\n"
@@ -500,6 +555,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     # Si ya tiene sesión guardada, no se inicia otro login ni se duplican datos.
     if load_user_session(user_id) or user_id in clients:
+        asyncio.create_task(run_initial_test(user_id))
         return
     tarea = qr_login_tasks.get(user_id)
     if tarea is not None and not tarea.done():
@@ -507,11 +563,16 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "⏳ Ya hay una conexión en curso en este chat. Revisa el mensaje anterior o envía /cancelar."
         )
         return
+    waiting_for_keywords.discard(user_id)
+    waiting_for_reply.discard(user_id)
+    await _delete_instruction_message(user_id)
     qr_login_tasks[user_id] = asyncio.create_task(qr_login_flow(user_id))
 
 async def cmd_top10(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = get_private_user_id(update)
     if user_id is None:
+        return
+    if await _pending_login_guard(update, user_id):
         return
     now = datetime.now(CUBA_TZ)
     cutoff = now - timedelta(days=30)
@@ -552,15 +613,19 @@ async def cmd_setkw(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = get_private_user_id(update)
     if user_id is None:
         return
+    if await _pending_login_guard(update, user_id):
+        return
     get_user_config(user_id)
     waiting_for_reply.discard(user_id)
     waiting_for_keywords.add(user_id)
-    await update.message.reply_text(
+    await _delete_instruction_message(user_id)
+    msg = await update.message.reply_text(
         "Envía la lista de parámetros separados por coma.\n"
         "- Máximo 5 parámetros.\n"
         "- Ejemplo: pizza, arroz blanco\n"
         "- Envía /cancelar para salir."
     )
+    instruction_messages[user_id] = msg
 
 async def cmd_cancelar(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = get_private_user_id(update)
@@ -574,15 +639,23 @@ async def cmd_cancelar(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ):
         waiting_for_keywords.discard(user_id)
         waiting_for_reply.discard(user_id)
+        await _delete_instruction_message(user_id)
         if tarea is not None and not tarea.done():
             tarea.cancel()
-        await update.message.reply_text("❌ Operación cancelada.")
+            try:
+                await tarea
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
     else:
         await update.message.reply_text("No hay nada que cancelar.")
 
 async def handle_keywords_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = get_private_user_id(update)
     if user_id is None:
+        return
+    if await _pending_login_guard(update, user_id):
         return
     if user_id in waiting_for_reply:
         new_text = update.message.text.strip()
@@ -593,6 +666,7 @@ async def handle_keywords_message(update: Update, context: ContextTypes.DEFAULT_
         cfg["auto_reply_text"] = new_text
         save_config(cfg, user_id)
         waiting_for_reply.discard(user_id)
+        instruction_messages.pop(user_id, None)
         await update.message.reply_text("✅ Respuesta actualizada.")
         return
     if user_id not in waiting_for_keywords:
@@ -611,16 +685,20 @@ async def handle_keywords_message(update: Update, context: ContextTypes.DEFAULT_
     cfg["keywords"] = parts
     save_config(cfg, user_id)
     waiting_for_keywords.discard(user_id)
+    instruction_messages.pop(user_id, None)
     await update.message.reply_text("✅ Parámetros actualizados:\n" + "\n".join(f"- {p}" for p in parts))
 
 async def cmd_setreply(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = get_private_user_id(update)
     if user_id is None:
         return
+    if await _pending_login_guard(update, user_id):
+        return
     get_user_config(user_id)
     if context.args:
         waiting_for_reply.discard(user_id)
         waiting_for_keywords.discard(user_id)
+        instruction_messages.pop(user_id, None)
         cfg = load_config(user_id)
         cfg["auto_reply_text"] = " ".join(context.args)
         save_config(cfg, user_id)
@@ -628,14 +706,18 @@ async def cmd_setreply(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     waiting_for_keywords.discard(user_id)
     waiting_for_reply.add(user_id)
-    await update.message.reply_text(
+    await _delete_instruction_message(user_id)
+    msg = await update.message.reply_text(
         "Envía el nuevo texto de la respuesta automática.\n"
         "- Envía /cancelar para salir."
     )
+    instruction_messages[user_id] = msg
 
 async def cmd_config(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = get_private_user_id(update)
     if user_id is None:
+        return
+    if await _pending_login_guard(update, user_id):
         return
     cfg = load_config(user_id)
     kws = cfg.get("keywords", [])
@@ -667,7 +749,7 @@ async def configure_bot_commands(bot):
     default_commands = [BotCommand(c, d) for c, d in comandos_base]
     await bot.set_my_commands(default_commands)
     admin_commands = default_commands + [
-        BotCommand("test", "Probar ahora todas las funciones (solo admin)"),
+        BotCommand("test", "Probar ahora todas las funciones"),
     ]
     await bot.set_my_commands(admin_commands, scope=BotCommandScopeChat(chat_id=MY_CHAT_ID))
 
