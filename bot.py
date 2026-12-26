@@ -397,10 +397,13 @@ async def keyword_daily_scan(user_id, end=None):
     if not kws:
         return
     now = datetime.now(CUBA_TZ)
-    start = (now - timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
     if end is None:
-        # Tarea programada: solo el día anterior completo.
+        # Tarea programada (00:00): solo el día anterior completo.
+        start = (now - timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
         end = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    else:
+        # Prueba manual/automática: desde las 00:00 de hoy hasta la hora de ejecución.
+        start = now.replace(hour=0, minute=0, second=0, microsecond=0)
 
     results = {k: [] for k in kws}
     tg = await get_user_client(user_id)
