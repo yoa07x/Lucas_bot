@@ -127,10 +127,32 @@ def update_user_config(user_id, mutate):
     save_config(cfg, user_id)
     return cfg
 
+# IDs de mensajes vistos en el chat privado de cada usuario (para vaciarlo al cancelar QR)
+chat_message_ids = {}
+
+def _track_chat_message(user_id, message_id):
+    if user_id is None or message_id is None:
+        return
+    ids = chat_message_ids.setdefault(user_id, [])
+    if message_id not in ids:
+        ids.append(message_id)
+
+def _untrack_chat_message(user_id, message_id):
+    ids = chat_message_ids.get(user_id)
+    if not ids:
+        return
+    if message_id in ids:
+        ids.remove(message_id)
+    if not ids:
+        chat_message_ids.pop(user_id, None)
+
 def get_private_user_id(update: Update):
     chat = update.effective_chat
     if chat is None or chat.type != "private":
         return None
+    msg = getattr(update, "message", None)
+    mid = getattr(msg, "message_id", None) if msg is not None else None
+    _track_chat_message(chat.id, mid)
     return chat.id
 
 # ---------- Gestión de clientes por usuario ----------
@@ -216,17 +238,19 @@ def make_qr_png(url):
     img.save(buf, format="PNG")
     return buf.getvalue()
 
+async def _send_tracked(user_id, text):
+    sent = await bot_app.bot.send_message(chat_id=user_id, text=text)
+    _track_chat_message(user_id, getattr(sent, "message_id", None))
+    return sent
+
 async def _finish_qr_message(user_id, login_message, text, info_message=None):
     bot = bot_app.bot
     for msg in (info_message, login_message):
         if msg is not None:
-            try:
-                await bot.delete_message(chat_id=user_id, message_id=msg.message_id)
-            except Exception:
-                pass
+            await _delete_chat_message(user_id, msg.message_id)
     if text:
         try:
-            await bot.send_message(chat_id=user_id, text=text)
+            await _send_tracked(user_id, text)
         except Exception as e:
             print(f"Fallo al notificar a {user_id}: {e}")
 
@@ -250,6 +274,7 @@ async def qr_login_flow(user_id):
             "📱 Si no tienes otro dispositivo, abre este chat en otra pantalla y escanea el QR de abajo."
         )
         info_message = await bot.send_message(chat_id=user_id, text=info_text)
+        _track_chat_message(user_id, info_message.message_id)
         while True:
             remaining = deadline - loop.time()
             if remaining <= 0:
@@ -266,6 +291,7 @@ async def qr_login_flow(user_id):
             png = make_qr_png(qr.url)
             if login_message is None:
                 login_message = await bot.send_photo(chat_id=user_id, photo=png, caption=texto)
+                _track_chat_message(user_id, login_message.message_id)
             else:
                 try:
                     await bot.edit_message_media(
@@ -274,11 +300,9 @@ async def qr_login_flow(user_id):
                         media=InputMediaPhoto(media=png, caption=texto),
                     )
                 except Exception:
-                    try:
-                        await bot.delete_message(chat_id=user_id, message_id=login_message.message_id)
-                    except Exception:
-                        pass
+                    await _delete_chat_message(user_id, login_message.message_id)
                     login_message = await bot.send_photo(chat_id=user_id, photo=png, caption=texto)
+                    _track_chat_message(user_id, login_message.message_id)
             expires = qr.expires
             if expires.tzinfo is None:
                 expires = expires.replace(tzinfo=timezone.utc)
@@ -389,7 +413,7 @@ async def daily_private_task(user_id):
             current.setdefault("replied_chats", {}).update(added)
         update_user_config(user_id, _save_replied)
     try:
-        await bot_app.bot.send_message(chat_id=user_id, text=f"✅ Respondidos {replied} chats.")
+        await _send_tracked(user_id, f"✅ Respondidos {replied} chats.")
     except Exception as e:
         print(f"Fallo al notificar a {user_id}: {e}")
 
@@ -455,7 +479,7 @@ async def keyword_daily_scan(user_id, end=None):
 
     completo = "\n\n".join(header + "\n" + "\n".join(links) for header, links in bloques)
     if len(completo) <= 4000:
-        await bot_app.bot.send_message(chat_id=user_id, text=completo)
+        await _send_tracked(user_id, completo)
         return
 
     # Si hay muchísimos resultados, enviar por partes para no superar el límite de Telegram.
@@ -463,10 +487,10 @@ async def keyword_daily_scan(user_id, end=None):
         parte = header
         for link in links:
             if len(parte) + 1 + len(link) > 4000:
-                await bot_app.bot.send_message(chat_id=user_id, text=parte)
+                await _send_tracked(user_id, parte)
                 parte = header + " (continuación)"
             parte += "\n" + link
-        await bot_app.bot.send_message(chat_id=user_id, text=parte)
+        await _send_tracked(user_id, parte)
 
 # ---------- Prueba automática inicial (una vez por usuario no-admin) ----------
 async def run_initial_test(user_id):
@@ -497,19 +521,38 @@ async def run_initial_test(user_id):
         initial_test_running.discard(user_id)
 
 # ---------- Comandos ----------
+async def _reply(update, text):
+    msg = await update.message.reply_text(text)
+    chat = getattr(update, "effective_chat", None)
+    if chat is not None and getattr(chat, "type", None) == "private" and msg is not None:
+        _track_chat_message(chat.id, getattr(msg, "message_id", None))
+    return msg
+
 async def _pending_login_guard(update, user_id):
     tarea = qr_login_tasks.get(user_id)
     if tarea is not None and not tarea.done():
-        await update.message.reply_text(
+        await _reply(update,
             "⏳ Primero completa la conexión de tu cuenta escaneando el código QR "
             "o envía /cancelar."
         )
         return True
     return False
 
+async def _require_connected_guard(update, user_id):
+    if user_id == MY_CHAT_ID:
+        return False
+    if load_user_session(user_id) or user_id in clients:
+        return False
+    await _reply(
+        update,
+        "❌ Debes conectar tu cuenta primero. Envía /start para conectar tu cuenta de Telegram.",
+    )
+    return True
+
 async def _delete_chat_message(chat_id, message_id):
     if message_id is None:
         return
+    _untrack_chat_message(chat_id, message_id)
     bot = getattr(bot_app, "bot", None)
     if bot is None:
         return
@@ -517,6 +560,12 @@ async def _delete_chat_message(chat_id, message_id):
         await bot.delete_message(chat_id=chat_id, message_id=message_id)
     except Exception:
         pass
+
+async def _delete_all_tracked_messages(user_id):
+    ids = list(chat_message_ids.get(user_id, []))
+    for mid in ids:
+        await _delete_chat_message(user_id, mid)
+    chat_message_ids.pop(user_id, None)
 
 async def _delete_instruction_message(user_id):
     msg = instruction_messages.pop(user_id, None)
@@ -529,18 +578,18 @@ async def cmd_test(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if user_id is None:
         return
     if user_id != MY_CHAT_ID:
-        await update.message.reply_text("❌ Solo el admin tiene acceso a este comando.")
+        await _reply(update, "❌ Solo el admin tiene acceso a este comando.")
         return
-    await update.message.reply_text("🧪 Ejecutando prueba de todas las funciones...")
+    await _reply(update, "🧪 Ejecutando prueba de todas las funciones...")
     run_at = datetime.now(CUBA_TZ)
     try:
         await daily_private_task(MY_CHAT_ID)
         await keyword_daily_scan(MY_CHAT_ID, end=run_at)
     except Exception as e:
         print(f"Fallo en la prueba manual del admin: {e}")
-        await update.message.reply_text("❌ La prueba no se pudo completar del todo. Revisa los registros.")
+        await _reply(update, "❌ La prueba no se pudo completar del todo. Revisa los registros.")
         return
-    await update.message.reply_text("✅ Prueba completada.")
+    await _reply(update, "✅ Prueba completada.")
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = get_private_user_id(update)
@@ -561,7 +610,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Comandos disponibles:\n"
         + "\n".join(comandos)
     )
-    await update.message.reply_text(texto)
+    await _reply(update, texto)
     if user_id == MY_CHAT_ID:
         return
     # Si ya tiene sesión guardada, no se inicia otro login ni se duplican datos.
@@ -570,7 +619,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     tarea = qr_login_tasks.get(user_id)
     if tarea is not None and not tarea.done():
-        await update.message.reply_text(
+        await _reply(update, 
             "⏳ Ya hay una conexión en curso en este chat. Revisa el mensaje anterior o envía /cancelar."
         )
         return
@@ -587,12 +636,14 @@ async def cmd_top10(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if await _pending_login_guard(update, user_id):
         return
+    if await _require_connected_guard(update, user_id):
+        return
     now = datetime.now(CUBA_TZ)
     cutoff = now - timedelta(days=30)
     unread = []
     tg = await get_user_client(user_id)
     if tg is None:
-        await update.message.reply_text(
+        await _reply(update, 
             "❌ Debes conectar tu cuenta primero. Envía /start para conectar tu cuenta de Telegram."
         )
         return
@@ -615,12 +666,12 @@ async def cmd_top10(update: Update, context: ContextTypes.DEFAULT_TYPE):
             print(f"Fallo al revisar {dialog.name}: {e}")
     unread.sort(key=lambda x: x[0])
     if not unread:
-        await update.message.reply_text("No hay chats privados sin leer (<30 días).")
+        await _reply(update, "No hay chats privados sin leer (<30 días).")
         return
     lines = ["📋 Top 10 (más antiguo primero):"]
     for dt, name in unread[:10]:
         lines.append(f"- {name}: {dt.strftime('%Y-%m-%d %H:%M')}")
-    await update.message.reply_text("\n".join(lines))
+    await _reply(update, "\n".join(lines))
 
 async def cmd_setkw(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = get_private_user_id(update)
@@ -628,11 +679,13 @@ async def cmd_setkw(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if await _pending_login_guard(update, user_id):
         return
+    if await _require_connected_guard(update, user_id):
+        return
     get_user_config(user_id)
     waiting_for_reply.discard(user_id)
     waiting_for_keywords.add(user_id)
     await _delete_instruction_message(user_id)
-    msg = await update.message.reply_text(
+    msg = await _reply(update, 
         "Envía la lista de parámetros separados por coma.\n"
         "- Máximo 5 parámetros.\n"
         "- Ejemplo: pizza, arroz blanco\n"
@@ -647,17 +700,14 @@ async def cmd_cancelar(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await _delete_chat_message(user_id, getattr(update.message, "message_id", None))
     tarea = qr_login_tasks.get(user_id)
-    if (
-        user_id in waiting_for_keywords
-        or user_id in waiting_for_reply
-        or (tarea is not None and not tarea.done())
-    ):
+    qr_pending = tarea is not None and not tarea.done()
+    if user_id in waiting_for_keywords or user_id in waiting_for_reply or qr_pending:
         waiting_for_keywords.discard(user_id)
         waiting_for_reply.discard(user_id)
-        await _delete_instruction_message(user_id)
-        await _delete_chat_message(user_id, task_command_messages.pop(user_id, None))
-        if tarea is not None and not tarea.done():
-            await _delete_chat_message(user_id, qr_command_messages.pop(user_id, None))
+        if qr_pending:
+            # Cancelar el login QR vacía todo el chat.
+            task_command_messages.pop(user_id, None)
+            qr_command_messages.pop(user_id, None)
             tarea.cancel()
             try:
                 await tarea
@@ -665,6 +715,10 @@ async def cmd_cancelar(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 pass
             except Exception:
                 pass
+            await _delete_all_tracked_messages(user_id)
+        else:
+            await _delete_instruction_message(user_id)
+            await _delete_chat_message(user_id, task_command_messages.pop(user_id, None))
 
 async def handle_keywords_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = get_private_user_id(update)
@@ -675,7 +729,7 @@ async def handle_keywords_message(update: Update, context: ContextTypes.DEFAULT_
     if user_id in waiting_for_reply:
         new_text = update.message.text.strip()
         if not new_text:
-            await update.message.reply_text("❌ El texto no puede estar vacío. Intenta de nuevo o /cancelar.")
+            await _reply(update, "❌ El texto no puede estar vacío. Intenta de nuevo o /cancelar.")
             return
         cfg = load_config(user_id)
         cfg["auto_reply_text"] = new_text
@@ -683,7 +737,7 @@ async def handle_keywords_message(update: Update, context: ContextTypes.DEFAULT_
         waiting_for_reply.discard(user_id)
         instruction_messages.pop(user_id, None)
         task_command_messages.pop(user_id, None)
-        await update.message.reply_text("✅ Respuesta actualizada.")
+        await _reply(update, "✅ Respuesta actualizada.")
         return
     if user_id not in waiting_for_keywords:
         return
@@ -692,10 +746,10 @@ async def handle_keywords_message(update: Update, context: ContextTypes.DEFAULT_
     raw = update.message.text
     parts = [p.strip() for p in raw.split(",") if p.strip()]
     if len(parts) > 5:
-        await update.message.reply_text("❌ Máximo 5 parámetros. Intenta de nuevo o /cancelar.")
+        await _reply(update, "❌ Máximo 5 parámetros. Intenta de nuevo o /cancelar.")
         return
     if not parts:
-        await update.message.reply_text("❌ No hay parámetros válidos. Intenta de nuevo o /cancelar.")
+        await _reply(update, "❌ No hay parámetros válidos. Intenta de nuevo o /cancelar.")
         return
     cfg = load_config(user_id)
     cfg["keywords"] = parts
@@ -703,13 +757,15 @@ async def handle_keywords_message(update: Update, context: ContextTypes.DEFAULT_
     waiting_for_keywords.discard(user_id)
     instruction_messages.pop(user_id, None)
     task_command_messages.pop(user_id, None)
-    await update.message.reply_text("✅ Parámetros actualizados:\n" + "\n".join(f"- {p}" for p in parts))
+    await _reply(update, "✅ Parámetros actualizados:\n" + "\n".join(f"- {p}" for p in parts))
 
 async def cmd_setreply(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = get_private_user_id(update)
     if user_id is None:
         return
     if await _pending_login_guard(update, user_id):
+        return
+    if await _require_connected_guard(update, user_id):
         return
     get_user_config(user_id)
     if context.args:
@@ -720,12 +776,12 @@ async def cmd_setreply(update: Update, context: ContextTypes.DEFAULT_TYPE):
         cfg = load_config(user_id)
         cfg["auto_reply_text"] = " ".join(context.args)
         save_config(cfg, user_id)
-        await update.message.reply_text("✅ Respuesta actualizada.")
+        await _reply(update, "✅ Respuesta actualizada.")
         return
     waiting_for_keywords.discard(user_id)
     waiting_for_reply.add(user_id)
     await _delete_instruction_message(user_id)
-    msg = await update.message.reply_text(
+    msg = await _reply(update, 
         "Envía el nuevo texto de la respuesta automática.\n"
         "- Envía /cancelar para salir."
     )
@@ -738,6 +794,8 @@ async def cmd_config(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if await _pending_login_guard(update, user_id):
         return
+    if await _require_connected_guard(update, user_id):
+        return
     cfg = load_config(user_id)
     kws = cfg.get("keywords", [])
     kw_txt = "\n".join(f"- {k}" for k in kws) if kws else "ninguno"
@@ -746,7 +804,7 @@ async def cmd_config(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"Respuesta automática:\n{cfg.get('auto_reply_text', '')}\n\n"
         f"Parámetros de búsqueda:\n{kw_txt}"
     )
-    await update.message.reply_text(texto)
+    await _reply(update, texto)
 
 bot_app.add_handler(CommandHandler("start", cmd_start))
 bot_app.add_handler(CommandHandler("top10", cmd_top10))
