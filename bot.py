@@ -411,6 +411,8 @@ async def keyword_daily_scan(user_id):
             async for msg in tg.iter_messages(entity, offset_date=end):
                 if to_cuba_tz(msg.date) < start:
                     break
+                if getattr(msg, "out", False):
+                    continue
                 if not msg.text:
                     continue
                 text = msg.text.casefold()
