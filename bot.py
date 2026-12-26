@@ -230,7 +230,15 @@ initial_test_running = set()
 QR_LOGIN_TIMEOUT = 300
 TELEGRAM_WEB_URL = "https://web.telegram.org/"
 qr_login_tasks = {}
+# Mensajes del flujo QR (/start, bienvenida, etc.) que se borran al cancelar.
 qr_command_messages = {}
+
+def _qr_remember(user_id, message_id):
+    if message_id is None:
+        return
+    ids = qr_command_messages.setdefault(user_id, [])
+    if message_id not in ids:
+        ids.append(message_id)
 
 def make_qr_png(url):
     img = qrcode.make(url)
@@ -551,15 +559,17 @@ async def _require_connected_guard(update, user_id):
 
 async def _delete_chat_message(chat_id, message_id):
     if message_id is None:
-        return
+        return False
     _untrack_chat_message(chat_id, message_id)
     bot = getattr(bot_app, "bot", None)
     if bot is None:
-        return
+        return False
     try:
         await bot.delete_message(chat_id=chat_id, message_id=message_id)
-    except Exception:
-        pass
+        return True
+    except Exception as e:
+        print(f"No se pudo borrar el mensaje {message_id} del chat {chat_id}: {e}")
+        return False
 
 async def _delete_all_tracked_messages(user_id):
     ids = list(chat_message_ids.get(user_id, []))
@@ -610,7 +620,9 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Comandos disponibles:\n"
         + "\n".join(comandos)
     )
-    await _reply(update, texto)
+    start_msg_id = getattr(update.message, "message_id", None)
+    welcome_msg = await _reply(update, texto)
+    welcome_msg_id = getattr(welcome_msg, "message_id", None)
     if user_id == MY_CHAT_ID:
         return
     # Si ya tiene sesión guardada, no se inicia otro login ni se duplican datos.
@@ -619,15 +631,21 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     tarea = qr_login_tasks.get(user_id)
     if tarea is not None and not tarea.done():
-        await _reply(update, 
+        pending_msg = await _reply(update, 
             "⏳ Ya hay una conexión en curso en este chat. Revisa el mensaje anterior o envía /cancelar."
         )
+        _qr_remember(user_id, start_msg_id)
+        _qr_remember(user_id, welcome_msg_id)
+        _qr_remember(user_id, getattr(pending_msg, "message_id", None))
         return
     waiting_for_keywords.discard(user_id)
     waiting_for_reply.discard(user_id)
     await _delete_instruction_message(user_id)
     task_command_messages.pop(user_id, None)
-    qr_command_messages[user_id] = getattr(update.message, "message_id", None)
+    # Guardar explícitamente el /start y la bienvenida para borrarlos al cancelar el QR.
+    qr_command_messages[user_id] = []
+    _qr_remember(user_id, start_msg_id)
+    _qr_remember(user_id, welcome_msg_id)
     qr_login_tasks[user_id] = asyncio.create_task(qr_login_flow(user_id))
 
 async def cmd_top10(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -707,6 +725,7 @@ async def cmd_cancelar(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if qr_pending:
             # Cancelar el login QR vacía todo el chat.
             task_command_messages.pop(user_id, None)
+            qr_cleanup_ids = list(qr_command_messages.get(user_id, []))
             qr_command_messages.pop(user_id, None)
             tarea.cancel()
             try:
@@ -715,6 +734,9 @@ async def cmd_cancelar(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 pass
             except Exception:
                 pass
+            # Borrar explícitamente /start y la bienvenida aunque no estén en el rastreo general.
+            for mid in qr_cleanup_ids:
+                await _delete_chat_message(user_id, mid)
             await _delete_all_tracked_messages(user_id)
         else:
             await _delete_instruction_message(user_id)
