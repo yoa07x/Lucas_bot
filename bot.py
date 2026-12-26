@@ -404,21 +404,28 @@ async def keyword_daily_scan(user_id):
         if dialog.is_user:
             continue
         try:
+            entity = dialog.entity
+            username = getattr(entity, "username", None)
             # offset_date=end sin reverse: mensajes anteriores a las 00:00 de hoy,
             # del más reciente al más antiguo; se corta al llegar al inicio de ayer.
-            async for msg in tg.iter_messages(dialog.entity, offset_date=end):
+            async for msg in tg.iter_messages(entity, offset_date=end):
                 if to_cuba_tz(msg.date) < start:
                     break
                 if not msg.text:
                     continue
-                text = msg.text.lower()
+                text = msg.text.casefold()
                 for kw in kws:
-                    if kw.lower() in text:
-                        link = (
-                            f"https://t.me/{dialog.entity.username}/{msg.id}"
-                            if dialog.entity.username
-                            else f"https://t.me/c/{dialog.entity.id}/{msg.id}"
-                        )
+                    if str(kw).casefold() in text:
+                        if username:
+                            link = f"https://t.me/{username}/{msg.id}"
+                        elif hasattr(entity, "megagroup") or hasattr(entity, "broadcast"):
+                            link = f"https://t.me/c/{entity.id}/{msg.id}"
+                        else:
+                            # Grupos básicos: Telegram no permite enlaces a mensajes.
+                            snippet = " ".join(msg.text.split())
+                            if len(snippet) > 60:
+                                snippet = snippet[:57] + "..."
+                            link = f'{dialog.name} (mensaje {msg.id}): {snippet}'
                         results[kw].append(link)
         except Exception as e:
             print(f"Fallo al escanear {dialog.name}: {e}")
@@ -426,10 +433,25 @@ async def keyword_daily_scan(user_id):
     bloques = []
     for kw in kws:
         if results[kw]:
-            bloques.append(f'Resultados para "{kw}":\n' + "\n".join(results[kw][:10]))
+            bloques.append((f'Resultados para "{kw}":', results[kw]))
 
-    if bloques:
-        await bot_app.bot.send_message(chat_id=user_id, text="\n\n".join(bloques))
+    if not bloques:
+        return
+
+    completo = "\n\n".join(header + "\n" + "\n".join(links) for header, links in bloques)
+    if len(completo) <= 4000:
+        await bot_app.bot.send_message(chat_id=user_id, text=completo)
+        return
+
+    # Si hay muchísimos resultados, enviar por partes para no superar el límite de Telegram.
+    for header, links in bloques:
+        parte = header
+        for link in links:
+            if len(parte) + 1 + len(link) > 4000:
+                await bot_app.bot.send_message(chat_id=user_id, text=parte)
+                parte = header + " (continuación)"
+            parte += "\n" + link
+        await bot_app.bot.send_message(chat_id=user_id, text=parte)
 
 # ---------- Comandos ----------
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
