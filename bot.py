@@ -386,14 +386,16 @@ async def daily_private_task(user_id):
         print(f"Fallo al notificar a {user_id}: {e}")
 
 # ---------- 00:00: buscar parámetros en el día anterior (por usuario) ----------
-async def keyword_daily_scan(user_id):
+async def keyword_daily_scan(user_id, end=None):
     cfg = load_config(user_id)
     kws = cfg.get("keywords", [])
     if not kws:
         return
     now = datetime.now(CUBA_TZ)
     start = (now - timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-    end = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    if end is None:
+        # Tarea programada: solo el día anterior completo.
+        end = now.replace(hour=0, minute=0, second=0, microsecond=0)
 
     results = {k: [] for k in kws}
     tg = await get_user_client(user_id)
@@ -456,19 +458,42 @@ async def keyword_daily_scan(user_id):
         await bot_app.bot.send_message(chat_id=user_id, text=parte)
 
 # ---------- Comandos ----------
+async def cmd_test(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = get_private_user_id(update)
+    if user_id is None:
+        return
+    if user_id != MY_CHAT_ID:
+        await update.message.reply_text("❌ Solo el admin tiene acceso a este comando.")
+        return
+    await update.message.reply_text("🧪 Ejecutando prueba de todas las funciones...")
+    run_at = datetime.now(CUBA_TZ)
+    try:
+        await daily_private_task(MY_CHAT_ID)
+        await keyword_daily_scan(MY_CHAT_ID, end=run_at)
+    except Exception as e:
+        print(f"Fallo en la prueba manual del admin: {e}")
+        await update.message.reply_text("❌ La prueba no se pudo completar del todo. Revisa los registros.")
+        return
+    await update.message.reply_text("✅ Prueba completada.")
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = get_private_user_id(update)
     if user_id is None:
         return
     get_user_config(user_id)
+    comandos = [
+        "/config - ver tu configuración",
+        "/setreply - cambiar la respuesta automática",
+        "/setkw - configurar palabras clave",
+        "/top10 - ver chats privados sin leer",
+        "/cancelar - cancelar lo que estés configurando",
+    ]
+    if user_id == MY_CHAT_ID:
+        comandos.append("/test - probar ahora todas las funciones (solo admin)")
     texto = (
         "Bienvenido a Lucas-bot\n\n"
         "Comandos disponibles:\n"
-        "/config - ver tu configuración\n"
-        "/setreply - cambiar la respuesta automática\n"
-        "/setkw - configurar palabras clave\n"
-        "/top10 - ver chats privados sin leer\n"
-        "/cancelar - cancelar lo que estés configurando"
+        + "\n".join(comandos)
     )
     await update.message.reply_text(texto)
     if user_id == MY_CHAT_ID:
@@ -628,7 +653,23 @@ bot_app.add_handler(CommandHandler("setkw", cmd_setkw))
 bot_app.add_handler(CommandHandler("cancelar", cmd_cancelar))
 bot_app.add_handler(CommandHandler("setreply", cmd_setreply))
 bot_app.add_handler(CommandHandler("config", cmd_config))
+bot_app.add_handler(CommandHandler("test", cmd_test))
 bot_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_keywords_message))
+
+async def configure_bot_commands(bot):
+    from telegram import BotCommand, BotCommandScopeChat
+    comandos_base = [
+        ("config", "Ver tu configuración"),
+        ("setreply", "Cambiar el texto de la respuesta automática"),
+        ("setkw", "Configurar palabras clave"),
+        ("top10", "Ver tus chats privados sin leer"),
+    ]
+    default_commands = [BotCommand(c, d) for c, d in comandos_base]
+    await bot.set_my_commands(default_commands)
+    admin_commands = default_commands + [
+        BotCommand("test", "Probar ahora todas las funciones (solo admin)"),
+    ]
+    await bot.set_my_commands(admin_commands, scope=BotCommandScopeChat(chat_id=MY_CHAT_ID))
 
 # ---------- Programador ----------
 async def scheduler():
@@ -669,12 +710,7 @@ async def main():
     await bot_app.initialize()
     await bot_app.start()
     await bot_app.updater.start_polling()
-    await bot_app.bot.set_my_commands([
-        ("config", "Ver tu configuración"),
-        ("setreply", "Cambiar el texto de la respuesta automática"),
-        ("setkw", "Configurar palabras clave"),
-        ("top10", "Ver tus chats privados sin leer"),
-    ])
+    await configure_bot_commands(bot_app.bot)
     await bot_app.bot.send_message(
         chat_id=MY_CHAT_ID,
         text=(
