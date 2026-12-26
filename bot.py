@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import io
 import json
 import os
 import threading
@@ -7,10 +8,11 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from zoneinfo import ZoneInfo
 
+import qrcode
 from telethon import TelegramClient
 from telethon.errors import SessionPasswordNeededError
 from telethon.sessions import StringSession
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import InputMediaPhoto, Update
 from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
 
 # redeploy trigger
@@ -202,6 +204,12 @@ waiting_for_reply = set()
 QR_LOGIN_TIMEOUT = 300
 qr_login_tasks = {}
 
+def make_qr_png(url):
+    img = qrcode.make(url)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
 async def _finish_qr_message(user_id, login_message, text):
     bot = bot_app.bot
     if login_message is not None:
@@ -230,28 +238,30 @@ async def qr_login_flow(user_id):
             remaining = deadline - loop.time()
             if remaining <= 0:
                 raise asyncio.TimeoutError
-            keyboard = InlineKeyboardMarkup([[
-                InlineKeyboardButton("🔐 Conectar mi cuenta de Telegram", url=qr.url)
-            ]])
             texto = (
                 "🔐 Conecta tu cuenta de Telegram para activar la respuesta automática "
                 "y el escaneo de palabras clave.\n\n"
-                "1. Pulsa el botón de abajo (o copia y abre el enlace en tu teléfono).\n"
-                "2. Confirma el inicio de sesión en Telegram.\n\n"
-                f"{qr.url}\n\n"
-                "El enlace se renueva solo si caduca. Envía /cancelar para cancelar."
+                "1. Abre este chat en otra pantalla (Telegram Web o Telegram Desktop en una PC).\n"
+                "2. En tu teléfono ve a Ajustes → Dispositivos → Vincular dispositivo.\n"
+                "3. Escanea este código QR.\n\n"
+                "El código se renueva solo si caduca. Envía /cancelar para cancelar."
             )
+            png = make_qr_png(qr.url)
             if login_message is None:
-                login_message = await bot.send_message(
-                    chat_id=user_id, text=texto, reply_markup=keyboard
-                )
+                login_message = await bot.send_photo(chat_id=user_id, photo=png, caption=texto)
             else:
-                await bot.edit_message_text(
-                    chat_id=user_id,
-                    message_id=login_message.message_id,
-                    text=texto,
-                    reply_markup=keyboard,
-                )
+                try:
+                    await bot.edit_message_media(
+                        chat_id=user_id,
+                        message_id=login_message.message_id,
+                        media=InputMediaPhoto(media=png, caption=texto),
+                    )
+                except Exception:
+                    try:
+                        await bot.delete_message(chat_id=user_id, message_id=login_message.message_id)
+                    except Exception:
+                        pass
+                    login_message = await bot.send_photo(chat_id=user_id, photo=png, caption=texto)
             expires = qr.expires
             if expires.tzinfo is None:
                 expires = expires.replace(tzinfo=timezone.utc)

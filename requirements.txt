@@ -1,3 +1,4 @@
 telethon
 python-telegram-bot
 tzdata
+qrcode[pil]
