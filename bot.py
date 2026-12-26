@@ -202,6 +202,7 @@ waiting_for_reply = set()
 
 # ---------- Conexión de cuentas de otros usuarios por QR / enlace ----------
 QR_LOGIN_TIMEOUT = 300
+TELEGRAM_WEB_URL = "https://web.telegram.org/"
 qr_login_tasks = {}
 
 def make_qr_png(url):
@@ -210,13 +211,14 @@ def make_qr_png(url):
     img.save(buf, format="PNG")
     return buf.getvalue()
 
-async def _finish_qr_message(user_id, login_message, text):
+async def _finish_qr_message(user_id, login_message, text, info_message=None):
     bot = bot_app.bot
-    if login_message is not None:
-        try:
-            await bot.delete_message(chat_id=user_id, message_id=login_message.message_id)
-        except Exception:
-            pass
+    for msg in (info_message, login_message):
+        if msg is not None:
+            try:
+                await bot.delete_message(chat_id=user_id, message_id=msg.message_id)
+            except Exception:
+                pass
     if text:
         try:
             await bot.send_message(chat_id=user_id, text=text)
@@ -227,6 +229,7 @@ async def qr_login_flow(user_id):
     bot = bot_app.bot
     tg = TelegramClient(StringSession(), API_ID, API_HASH)
     login_message = None
+    info_message = None
     keep_client = False
     final_text = None
     try:
@@ -234,6 +237,14 @@ async def qr_login_flow(user_id):
         qr = await tg.qr_login()
         loop = asyncio.get_running_loop()
         deadline = loop.time() + QR_LOGIN_TIMEOUT
+        info_text = (
+            "💻 Si tienes una PC u otro teléfono con Telegram ya iniciado, abre este enlace:\n"
+            f"{TELEGRAM_WEB_URL}\n\n"
+            "Busca este chat del bot y verás el código QR. Luego, desde tu teléfono principal, "
+            "ve primero a Ajustes → Dispositivos → Vincular dispositivo y escanea el código.\n\n"
+            "📱 Si no tienes otro dispositivo, abre este chat en otra pantalla y escanea el QR de abajo."
+        )
+        info_message = await bot.send_message(chat_id=user_id, text=info_text)
         while True:
             remaining = deadline - loop.time()
             if remaining <= 0:
@@ -241,8 +252,9 @@ async def qr_login_flow(user_id):
             texto = (
                 "🔐 Conecta tu cuenta de Telegram para activar la respuesta automática "
                 "y el escaneo de palabras clave.\n\n"
-                "1. Abre este chat en otra pantalla (Telegram Web o Telegram Desktop en una PC).\n"
-                "2. En tu teléfono ve a Ajustes → Dispositivos → Vincular dispositivo.\n"
+                "1. Abre este chat en otra pantalla (Telegram Web o Telegram Desktop en una PC) "
+                f"o entra a {TELEGRAM_WEB_URL}\n"
+                "2. En tu teléfono principal ve a Ajustes → Dispositivos → Vincular dispositivo.\n"
                 "3. Escanea este código QR.\n\n"
                 "El código se renueva solo si caduca. Envía /cancelar para cancelar."
             )
@@ -317,7 +329,7 @@ async def qr_login_flow(user_id):
                 await tg.disconnect()
             except Exception:
                 pass
-        await _finish_qr_message(user_id, login_message, final_text)
+        await _finish_qr_message(user_id, login_message, final_text, info_message)
         qr_login_tasks.pop(user_id, None)
 
 # ---------- 08:00: responder privados (por usuario) ----------
