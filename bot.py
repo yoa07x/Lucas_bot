@@ -201,12 +201,14 @@ bot_app = Application.builder().token(BOT_TOKEN).build()
 waiting_for_keywords = set()
 waiting_for_reply = set()
 instruction_messages = {}
+task_command_messages = {}
 initial_test_running = set()
 
 # ---------- Conexión de cuentas de otros usuarios por QR / enlace ----------
 QR_LOGIN_TIMEOUT = 300
 TELEGRAM_WEB_URL = "https://web.telegram.org/"
 qr_login_tasks = {}
+qr_command_messages = {}
 
 def make_qr_png(url):
     img = qrcode.make(url)
@@ -334,6 +336,7 @@ async def qr_login_flow(user_id):
                 pass
         await _finish_qr_message(user_id, login_message, final_text, info_message)
         qr_login_tasks.pop(user_id, None)
+        qr_command_messages.pop(user_id, None)
         if keep_client and user_id != MY_CHAT_ID:
             asyncio.create_task(run_initial_test(user_id))
 
@@ -574,6 +577,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     waiting_for_keywords.discard(user_id)
     waiting_for_reply.discard(user_id)
     await _delete_instruction_message(user_id)
+    task_command_messages.pop(user_id, None)
+    qr_command_messages[user_id] = getattr(update.message, "message_id", None)
     qr_login_tasks[user_id] = asyncio.create_task(qr_login_flow(user_id))
 
 async def cmd_top10(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -634,6 +639,7 @@ async def cmd_setkw(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "- Envía /cancelar para salir."
     )
     instruction_messages[user_id] = msg
+    task_command_messages[user_id] = getattr(update.message, "message_id", None)
 
 async def cmd_cancelar(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = get_private_user_id(update)
@@ -649,7 +655,9 @@ async def cmd_cancelar(update: Update, context: ContextTypes.DEFAULT_TYPE):
         waiting_for_keywords.discard(user_id)
         waiting_for_reply.discard(user_id)
         await _delete_instruction_message(user_id)
+        await _delete_chat_message(user_id, task_command_messages.pop(user_id, None))
         if tarea is not None and not tarea.done():
+            await _delete_chat_message(user_id, qr_command_messages.pop(user_id, None))
             tarea.cancel()
             try:
                 await tarea
@@ -657,8 +665,6 @@ async def cmd_cancelar(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 pass
             except Exception:
                 pass
-    else:
-        await update.message.reply_text("No hay nada que cancelar.")
 
 async def handle_keywords_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = get_private_user_id(update)
@@ -676,6 +682,7 @@ async def handle_keywords_message(update: Update, context: ContextTypes.DEFAULT_
         save_config(cfg, user_id)
         waiting_for_reply.discard(user_id)
         instruction_messages.pop(user_id, None)
+        task_command_messages.pop(user_id, None)
         await update.message.reply_text("✅ Respuesta actualizada.")
         return
     if user_id not in waiting_for_keywords:
@@ -695,6 +702,7 @@ async def handle_keywords_message(update: Update, context: ContextTypes.DEFAULT_
     save_config(cfg, user_id)
     waiting_for_keywords.discard(user_id)
     instruction_messages.pop(user_id, None)
+    task_command_messages.pop(user_id, None)
     await update.message.reply_text("✅ Parámetros actualizados:\n" + "\n".join(f"- {p}" for p in parts))
 
 async def cmd_setreply(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -707,7 +715,8 @@ async def cmd_setreply(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if context.args:
         waiting_for_reply.discard(user_id)
         waiting_for_keywords.discard(user_id)
-        instruction_messages.pop(user_id, None)
+        await _delete_instruction_message(user_id)
+        task_command_messages.pop(user_id, None)
         cfg = load_config(user_id)
         cfg["auto_reply_text"] = " ".join(context.args)
         save_config(cfg, user_id)
@@ -721,6 +730,7 @@ async def cmd_setreply(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "- Envía /cancelar para salir."
     )
     instruction_messages[user_id] = msg
+    task_command_messages[user_id] = getattr(update.message, "message_id", None)
 
 async def cmd_config(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = get_private_user_id(update)
