@@ -504,17 +504,22 @@ async def _pending_login_guard(update, user_id):
         return True
     return False
 
-async def _delete_instruction_message(user_id):
-    msg = instruction_messages.pop(user_id, None)
-    if msg is None:
+async def _delete_chat_message(chat_id, message_id):
+    if message_id is None:
         return
     bot = getattr(bot_app, "bot", None)
     if bot is None:
         return
     try:
-        await bot.delete_message(chat_id=user_id, message_id=msg.message_id)
+        await bot.delete_message(chat_id=chat_id, message_id=message_id)
     except Exception:
         pass
+
+async def _delete_instruction_message(user_id):
+    msg = instruction_messages.pop(user_id, None)
+    if msg is None:
+        return
+    await _delete_chat_message(user_id, msg.message_id)
 
 async def cmd_test(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = get_private_user_id(update)
@@ -634,6 +639,7 @@ async def cmd_cancelar(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = get_private_user_id(update)
     if user_id is None:
         return
+    await _delete_chat_message(user_id, getattr(update.message, "message_id", None))
     tarea = qr_login_tasks.get(user_id)
     if (
         user_id in waiting_for_keywords
