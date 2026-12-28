@@ -50,6 +50,11 @@ def to_cuba_tz(dt):
         dt = dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(CUBA_TZ)
 
+def _is_service_message(msg):
+    # Avisos de servicio de Telegram (uniones a grupos, "se unió a Telegram",
+    # cambios de nombre/foto, etc.). No son mensajes escritos por personas.
+    return getattr(msg, "action", None) is not None
+
 DEFAULT_CONFIG = {
     "auto_reply_text": (
         "Hola! Soy Lucas, el bot al servicio de manejo de esta cuenta, "
@@ -395,9 +400,10 @@ async def daily_private_task(user_id):
             continue
         try:
             msgs = await tg.get_messages(entity, limit=dialog.unread_count)
-            if not msgs:
+            real_msgs = [m for m in msgs if not _is_service_message(m)]
+            if not real_msgs:
                 continue
-            oldest = msgs[-1]
+            oldest = real_msgs[-1]
             if oldest.out:
                 continue
             if to_cuba_tz(oldest.date) > cutoff:
@@ -406,7 +412,7 @@ async def daily_private_task(user_id):
             chat_id = str(entity.id)
             if chat_id in replied_map:
                 latest = await tg.get_messages(entity, limit=1)
-                if not latest or latest[0].out:
+                if not latest or _is_service_message(latest[0]) or latest[0].out:
                     continue
 
             await tg.send_message(entity, reply_text)
@@ -457,6 +463,8 @@ async def keyword_daily_scan(user_id, end=None):
                 if to_cuba_tz(msg.date) < start:
                     break
                 if getattr(msg, "out", False):
+                    continue
+                if _is_service_message(msg):
                     continue
                 if not msg.text:
                     continue
