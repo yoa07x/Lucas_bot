@@ -618,7 +618,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/config - ver tu configuración",
         "/setreply - cambiar la respuesta automática",
         "/setkw - configurar palabras clave",
-        "/top10 - ver chats privados sin leer",
+        "/top10 - Ver top 10 chats privados sin leer",
         "/cancelar - cancelar lo que estés configurando",
     ]
     if user_id == MY_CHAT_ID:
@@ -851,7 +851,7 @@ async def configure_bot_commands(bot):
         ("config", "Ver tu configuración"),
         ("setreply", "Cambiar el texto de la respuesta automática"),
         ("setkw", "Configurar palabras clave"),
-        ("top10", "Ver tus chats privados sin leer"),
+        ("top10", "Ver top 10 chats privados sin leer"),
     ]
     default_commands = [BotCommand(c, d) for c, d in comandos_base]
     await bot.set_my_commands(default_commands)
