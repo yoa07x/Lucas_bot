@@ -12,8 +12,8 @@ import qrcode
 from telethon import TelegramClient, events
 from telethon.errors import SessionPasswordNeededError
 from telethon.sessions import StringSession
-from telegram import InputMediaPhoto, Update
-from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Update
+from telegram.ext import Application, CallbackQueryHandler, CommandHandler, MessageHandler, ContextTypes, filters
 
 # redeploy trigger
 
@@ -289,8 +289,11 @@ def make_qr_png(url):
     img.save(buf, format="PNG")
     return buf.getvalue()
 
-async def _send_tracked(user_id, text):
-    sent = await bot_app.bot.send_message(chat_id=user_id, text=text)
+async def _send_tracked(user_id, text, reply_markup=None):
+    kwargs = {"chat_id": user_id, "text": text}
+    if reply_markup is not None:
+        kwargs["reply_markup"] = reply_markup
+    sent = await bot_app.bot.send_message(**kwargs)
     _track_chat_message(user_id, getattr(sent, "message_id", None))
     return sent
 
@@ -581,12 +584,50 @@ def _custom_answers_menu_text():
         "🗂️ Respuestas automáticas personalizadas por palabra clave (chat privado)\n\n"
         "Esto no es la respuesta automática por inactividad de las 08:00; "
         "esa se configura con /setreply.\n\n"
-        "¿Qué quieres hacer?\n"
-        "1. ➕ Añadir respuesta personalizada\n"
-        "2. ✏️ Editar respuesta personalizada\n"
-        "3. 🗑️ Eliminar respuesta personalizada\n\n"
-        "Envía 1, 2 o 3. /cancelar para salir."
+        "¿Qué quieres hacer?\n\n"
+        "Selecciona una opción con los botones de abajo. /cancelar para salir."
     )
+
+def _custom_answer_button_label(text, limit=55):
+    label = " ".join(str(text).split()) or "(sin parámetro)"
+    if len(label) > limit:
+        label = label[: limit - 3] + "..."
+    return label
+
+def _custom_answers_menu_markup():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("➕ Añadir respuesta personalizada", callback_data="ca:add")],
+        [InlineKeyboardButton("✏️ Editar respuesta personalizada", callback_data="ca:edit")],
+        [InlineKeyboardButton("🗑️ Eliminar respuesta personalizada", callback_data="ca:delete")],
+    ])
+
+def _custom_answers_select_markup(action, answers):
+    rows = []
+    for idx, item in enumerate(answers):
+        label = _custom_answer_button_label(item.get("trigger", ""))
+        rows.append([InlineKeyboardButton(label, callback_data=f"ca:{action}:{idx}")])
+    return InlineKeyboardMarkup(rows)
+
+async def _edit_custom_guide(user_id, text, reply_markup=None):
+    markup = reply_markup if reply_markup is not None else InlineKeyboardMarkup([])
+    guide = instruction_messages.get(user_id)
+    if guide is not None:
+        bot = getattr(bot_app, "bot", None)
+        edit = getattr(bot, "edit_message_text", None)
+        if callable(edit):
+            try:
+                await edit(
+                    chat_id=user_id,
+                    message_id=guide.message_id,
+                    text=text,
+                    reply_markup=markup,
+                )
+                return guide
+            except Exception as e:
+                print(f"No se pudo actualizar el mensaje guía de {user_id}: {e}")
+    sent = await _send_tracked(user_id, text, reply_markup=markup)
+    instruction_messages[user_id] = sent
+    return sent
 
 def _format_custom_answers_index(answers):
     return "\n".join(
@@ -939,9 +980,14 @@ async def cmd_custom_answers(update: Update, context: ContextTypes.DEFAULT_TYPE)
     waiting_for_keywords.discard(user_id)
     waiting_for_reply.discard(user_id)
     await _delete_instruction_message(user_id)
+    await _delete_chat_message(user_id, task_command_messages.pop(user_id, None))
     custom_answer_states[user_id] = {"step": "menu"}
-    msg = await _reply(update, _custom_answers_menu_text())
-    instruction_messages[user_id] = msg
+    guide = await _send_tracked(
+        user_id,
+        _custom_answers_menu_text(),
+        reply_markup=_custom_answers_menu_markup(),
+    )
+    instruction_messages[user_id] = guide
     task_command_messages[user_id] = getattr(update.message, "message_id", None)
 
 def _find_custom_answer(answers, trigger):
@@ -953,104 +999,98 @@ def _find_custom_answer(answers, trigger):
             return i
     return None
 
-def _parse_custom_answer_choice(text, count):
-    if not text.isdigit():
-        return None
-    idx = int(text) - 1
-    if 0 <= idx < count:
-        return idx
-    return None
+def _custom_add_response_prompt(trigger):
+    return (
+        "➕ Añadir respuesta personalizada\n\n"
+        f"Parámetro: {trigger}\n\n"
+        "Envía la respuesta automática que se enviará cuando un mensaje privado contenga ese parámetro.\n"
+        "- Envía /cancelar para salir."
+    )
+
+def _custom_edit_response_prompt(trigger, response):
+    preview = " ".join(str(response).split())
+    if len(preview) > 200:
+        preview = preview[:197] + "..."
+    return (
+        "✏️ Editar respuesta personalizada\n\n"
+        f"Parámetro: {trigger}\n"
+        f"Respuesta actual: {preview}\n\n"
+        "Envía la nueva respuesta. /cancelar para salir."
+    )
+
+async def _finish_custom_flow(user_id, confirmation):
+    custom_answer_states.pop(user_id, None)
+    await _delete_instruction_message(user_id)
+    await _delete_chat_message(user_id, task_command_messages.pop(user_id, None))
+    await _send_tracked(user_id, confirmation)
+
+async def _answer_callback(query, text=None, show_alert=False):
+    try:
+        if text is None:
+            await query.answer()
+        else:
+            await query.answer(text, show_alert=show_alert)
+    except Exception:
+        pass
 
 async def _handle_custom_answer_message(update, user_id):
     state = custom_answer_states.get(user_id)
     if state is None:
         return
+    # El mensaje del usuario se borra siempre; la interfaz solo conserva el mensaje guía.
+    await _delete_chat_message(user_id, getattr(update.message, "message_id", None))
     raw = getattr(update.message, "text", "") or ""
     text = raw.strip()
     step = state.get("step")
     if not text:
-        await _reply(update, "❌ El texto no puede estar vacío. Intenta de nuevo o /cancelar.")
         return
-
-    if step == "menu":
-        if text == "1":
-            state["step"] = "add_trigger"
-            state.pop("trigger", None)
-            await _set_instruction(
-                update,
-                user_id,
-                "➕ Añadir respuesta personalizada\n\n"
-                "Envía el parámetro: la cadena de texto que se buscará en los mensajes privados entrantes.\n"
-                "- Envía /cancelar para salir.",
-            )
-        elif text == "2":
-            answers = load_config(user_id).get("custom_answers", [])
-            if not answers:
-                await _reply(update, "❌ No hay respuestas personalizadas para editar.")
-                return
-            state["step"] = "edit_select"
-            await _set_instruction(
-                update,
-                user_id,
-                "✏️ Editar respuesta personalizada\n\n"
-                "Parámetros configurados:\n"
-                + _format_custom_answers_index(answers)
-                + "\n\nEnvía el número del parámetro a editar. /cancelar para salir.",
-            )
-        elif text == "3":
-            answers = load_config(user_id).get("custom_answers", [])
-            if not answers:
-                await _reply(update, "❌ No hay respuestas personalizadas para eliminar.")
-                return
-            state["step"] = "delete_select"
-            await _set_instruction(
-                update,
-                user_id,
-                "🗑️ Eliminar respuesta personalizada\n\n"
-                "Parámetros configurados:\n"
-                + _format_custom_answers_index(answers)
-                + "\n\nEnvía el número del parámetro a eliminar. /cancelar para salir.",
-            )
-        else:
-            await _reply(update, "❌ Opción inválida. Envía 1, 2 o 3, o /cancelar para salir.")
+    # En los menús con botones, el texto escrito por el usuario no avanza el flujo.
+    if step in ("menu", "edit_select", "delete_select"):
         return
 
     if step == "add_trigger":
         trigger = text
         if len(trigger) > 200:
-            await _reply(update, "❌ El parámetro es demasiado largo (máximo 200 caracteres). Intenta de nuevo o /cancelar.")
+            await _edit_custom_guide(
+                user_id,
+                "➕ Añadir respuesta personalizada\n\n"
+                "❌ El parámetro es demasiado largo (máximo 200 caracteres). "
+                "Intenta de nuevo o /cancelar.",
+            )
             return
         answers = load_config(user_id).get("custom_answers", [])
         if _find_custom_answer(answers, trigger) is not None:
-            await _reply(
-                update,
-                "❌ Ya existe una respuesta personalizada para ese parámetro. "
-                "Usa la opción 2 (Editar) o envía otro parámetro.",
+            await _edit_custom_guide(
+                user_id,
+                "➕ Añadir respuesta personalizada\n\n"
+                f'❌ Ya existe una respuesta personalizada para "{trigger}".\n'
+                "Usa la opción Editar (envía /custom_answers y elige ✏️ Editar) "
+                "o envía otro parámetro.\n"
+                "- Envía /cancelar para salir.",
             )
             return
         state["trigger"] = trigger
         state["step"] = "add_response"
-        await _set_instruction(
-            update,
-            user_id,
-            "➕ Añadir respuesta personalizada\n\n"
-            f"Parámetro: {trigger}\n\n"
-            "Envía la respuesta automática que se enviará cuando un mensaje privado contenga ese parámetro.\n"
-            "- Envía /cancelar para salir.",
-        )
+        await _edit_custom_guide(user_id, _custom_add_response_prompt(trigger))
         return
 
     if step == "add_response":
         response = text
-        if len(response) > 4000:
-            await _reply(update, "❌ La respuesta es demasiado larga (máximo 4000 caracteres). Intenta de nuevo o /cancelar.")
-            return
         trigger = str(state.get("trigger", "")).strip()
         if not trigger:
-            custom_answer_states.pop(user_id, None)
-            instruction_messages.pop(user_id, None)
-            task_command_messages.pop(user_id, None)
-            await _reply(update, "❌ Se perdió el parámetro. Envía /custom_answers para empezar de nuevo.")
+            await _finish_custom_flow(
+                user_id,
+                "❌ Se perdió el parámetro. Envía /custom_answers para empezar de nuevo.",
+            )
+            return
+        if len(response) > 4000:
+            await _edit_custom_guide(
+                user_id,
+                "➕ Añadir respuesta personalizada\n\n"
+                f"Parámetro: {trigger}\n\n"
+                "❌ La respuesta es demasiado larga (máximo 4000 caracteres). "
+                "Intenta de nuevo o /cancelar.",
+            )
             return
 
         def _add(current):
@@ -1059,74 +1099,163 @@ async def _handle_custom_answer_message(update, user_id):
             )
 
         update_user_config(user_id, _add)
-        custom_answer_states.pop(user_id, None)
-        instruction_messages.pop(user_id, None)
-        task_command_messages.pop(user_id, None)
-        await _reply(update, f'✅ Respuesta personalizada añadida para "{trigger}".')
-        return
-
-    if step == "edit_select":
-        answers = load_config(user_id).get("custom_answers", [])
-        idx = _parse_custom_answer_choice(text, len(answers))
-        if idx is None:
-            await _reply(update, "❌ Número inválido. Envía el número de un parámetro de la lista o /cancelar.")
-            return
-        trigger = str(answers[idx].get("trigger", ""))
-        state["trigger"] = trigger
-        state["step"] = "edit_response"
-        await _set_instruction(
-            update,
-            user_id,
-            "✏️ Editar respuesta personalizada\n\n"
-            f"Parámetro: {trigger}\n"
-            f"Respuesta actual: {answers[idx].get('response', '')}\n\n"
-            "Envía la nueva respuesta. /cancelar para salir.",
+        await _finish_custom_flow(
+            user_id, f'✅ Respuesta personalizada añadida para "{trigger}".'
         )
         return
 
     if step == "edit_response":
         response = text
-        if len(response) > 4000:
-            await _reply(update, "❌ La respuesta es demasiado larga (máximo 4000 caracteres). Intenta de nuevo o /cancelar.")
-            return
         trigger = str(state.get("trigger", ""))
+        if len(response) > 4000:
+            await _edit_custom_guide(
+                user_id,
+                "✏️ Editar respuesta personalizada\n\n"
+                f"Parámetro: {trigger}\n\n"
+                "❌ La respuesta es demasiado larga (máximo 4000 caracteres). "
+                "Intenta de nuevo o /cancelar.",
+            )
+            return
         cfg = load_config(user_id)
         answers = cfg.get("custom_answers", [])
         idx = _find_custom_answer(answers, trigger)
         if idx is None:
-            custom_answer_states.pop(user_id, None)
-            instruction_messages.pop(user_id, None)
-            task_command_messages.pop(user_id, None)
-            await _reply(update, "❌ Ese parámetro ya no existe. Envía /custom_answers para empezar de nuevo.")
+            await _finish_custom_flow(
+                user_id,
+                "❌ Ese parámetro ya no existe. Envía /custom_answers para empezar de nuevo.",
+            )
             return
         answers[idx]["response"] = response
         cfg["custom_answers"] = answers
         save_config(cfg, user_id)
-        custom_answer_states.pop(user_id, None)
-        instruction_messages.pop(user_id, None)
-        task_command_messages.pop(user_id, None)
-        await _reply(update, f'✅ Respuesta actualizada para "{trigger}".')
+        await _finish_custom_flow(
+            user_id, f'✅ Respuesta actualizada para "{trigger}".'
+        )
         return
 
-    if step == "delete_select":
-        cfg = load_config(user_id)
-        answers = cfg.get("custom_answers", [])
-        idx = _parse_custom_answer_choice(text, len(answers))
-        if idx is None:
-            await _reply(update, "❌ Número inválido. Envía el número de un parámetro de la lista o /cancelar.")
+    await _finish_custom_flow(
+        user_id,
+        "❌ Ocurrió un error en la configuración. Envía /custom_answers para empezar de nuevo.",
+    )
+
+async def handle_custom_answer_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = getattr(update, "callback_query", None)
+    if query is None:
+        return
+    from_user = getattr(query, "from_user", None)
+    user_id = getattr(from_user, "id", None)
+    if user_id is None:
+        await _answer_callback(query)
+        return
+    msg = getattr(query, "message", None)
+    chat = getattr(msg, "chat", None)
+    if (
+        chat is None
+        or getattr(chat, "type", None) != "private"
+        or getattr(chat, "id", None) != user_id
+    ):
+        await _answer_callback(query)
+        return
+
+    data = getattr(query, "data", "") or ""
+    state = custom_answer_states.get(user_id)
+    guide = instruction_messages.get(user_id)
+    if (
+        not data.startswith("ca:")
+        or state is None
+        or guide is None
+        or getattr(msg, "message_id", None) != getattr(guide, "message_id", None)
+    ):
+        await _answer_callback(query, "Esta opción ya no está disponible.", show_alert=True)
+        return
+
+    parts = data.split(":")
+    action = parts[1] if len(parts) > 1 else ""
+    arg = parts[2] if len(parts) > 2 else None
+    step = state.get("step")
+    cfg = load_config(user_id)
+    answers = cfg.get("custom_answers", [])
+    if not isinstance(answers, list):
+        answers = []
+
+    if action == "add" and arg is None and step == "menu":
+        await _answer_callback(query)
+        state["step"] = "add_trigger"
+        state.pop("trigger", None)
+        await _edit_custom_guide(
+            user_id,
+            "➕ Añadir respuesta personalizada\n\n"
+            "Envía el parámetro: la cadena de texto que se buscará en los mensajes privados entrantes.\n"
+            "- Envía /cancelar para salir.",
+        )
+        return
+
+    if action == "edit" and arg is None and step == "menu":
+        if not answers:
+            await _answer_callback(query, "No hay respuestas personalizadas para editar.", show_alert=True)
+            return
+        await _answer_callback(query)
+        state["step"] = "edit_select"
+        state.pop("trigger", None)
+        await _edit_custom_guide(
+            user_id,
+            "✏️ Editar respuesta personalizada\n\n"
+            "Selecciona el parámetro que quieres editar con los botones de abajo. "
+            "/cancelar para salir.",
+            _custom_answers_select_markup("edit", answers),
+        )
+        return
+
+    if action == "delete" and arg is None and step == "menu":
+        if not answers:
+            await _answer_callback(query, "No hay respuestas personalizadas para eliminar.", show_alert=True)
+            return
+        await _answer_callback(query)
+        state["step"] = "delete_select"
+        state.pop("trigger", None)
+        await _edit_custom_guide(
+            user_id,
+            "🗑️ Eliminar respuesta personalizada\n\n"
+            "Selecciona el parámetro que quieres eliminar con los botones de abajo. "
+            "/cancelar para salir.",
+            _custom_answers_select_markup("delete", answers),
+        )
+        return
+
+    if action in ("edit", "delete") and arg is not None and step == f"{action}_select":
+        if not arg.isdigit():
+            await _answer_callback(query, "Esta opción ya no está disponible.", show_alert=True)
+            return
+        idx = int(arg)
+        if idx < 0 or idx >= len(answers):
+            await _answer_callback(query, "Ese parámetro ya no existe.", show_alert=True)
+            state["step"] = "menu"
+            state.pop("trigger", None)
+            await _edit_custom_guide(
+                user_id, _custom_answers_menu_text(), _custom_answers_menu_markup()
+            )
+            return
+        if action == "edit":
+            await _answer_callback(query)
+            item = answers[idx]
+            trigger = str(item.get("trigger", ""))
+            state["trigger"] = trigger
+            state["step"] = "edit_response"
+            await _edit_custom_guide(
+                user_id,
+                _custom_edit_response_prompt(trigger, item.get("response", "")),
+            )
             return
         removed = answers.pop(idx)
         cfg["custom_answers"] = answers
         save_config(cfg, user_id)
-        custom_answer_states.pop(user_id, None)
-        instruction_messages.pop(user_id, None)
-        task_command_messages.pop(user_id, None)
-        await _reply(update, f'🗑️ Respuesta eliminada para "{removed.get("trigger", "")}".')
+        await _answer_callback(query)
+        await _finish_custom_flow(
+            user_id, f'🗑️ Respuesta eliminada para "{removed.get("trigger", "")}".'
+        )
         return
 
-    custom_answer_states.pop(user_id, None)
-    instruction_messages.pop(user_id, None)
-    task_command_messages.pop(user_id, None)
+    await _answer_callback(query, "Esta opción ya no está disponible.", show_alert=True)
 
 async def cmd_cancelar(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = get_private_user_id(update)
@@ -1266,13 +1395,13 @@ def _help_text(user_id):
         "/help - Mostrar este resumen de los comandos.",
         "/config - Ver tu configuración actual.",
         "/setreply - Cambiar la respuesta automática por inactividad (08:00) que se envía a chats privados con mensajes sin leer de 5 días o más.",
-        "/custom_answers - Añadir, editar o eliminar respuestas automáticas personalizadas por palabra clave en chats privados (se responden 2 segundos después del mensaje).",
+        "/custom_answers - Añadir, editar o eliminar respuestas automáticas personalizadas por palabra clave en chats privados.",
         "/setkw - Configurar las palabras clave que se buscan en grupos y canales (máximo 5).",
         "/top10 - Ver los 10 chats privados con mensajes sin leer más antiguos (de los últimos 30 días).",
-        "/cancelar - Cancelar la configuración en curso o la conexión por QR.",
+        "/cancelar - Cancelar la configuración actual.",
     ]
     if user_id == MY_CHAT_ID:
-        lineas.append("/test - Probar ahora todas las funciones (solo admin).")
+        lineas.append("/test - Probar ahora todas las funciones.")
     return "\n".join(lineas)
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1294,6 +1423,7 @@ bot_app.add_handler(CommandHandler("setreply", cmd_setreply))
 bot_app.add_handler(CommandHandler("config", cmd_config))
 bot_app.add_handler(CommandHandler("help", cmd_help))
 bot_app.add_handler(CommandHandler("test", cmd_test))
+bot_app.add_handler(CallbackQueryHandler(handle_custom_answer_callback, pattern=r"^ca:"))
 bot_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_keywords_message))
 
 async def configure_bot_commands(bot):
@@ -1302,7 +1432,7 @@ async def configure_bot_commands(bot):
         ("config", "Ver tu configuración"),
         ("setreply", "Cambiar respuesta automática por inactividad (08:00)"),
         ("custom_answers", "Configurar respuestas personalizadas por palabra clave (chat privado)"),
-        ("setkw", "Configurar palabras clave"),
+        ("setkw", "notificacion diaria de coincidencias en mensajes de grupos y canales por parametros de busqueda"),
         ("top10", "Ver top 10 chats privados sin leer"),
         ("help", "Ver un resumen de los comandos"),
     ]
