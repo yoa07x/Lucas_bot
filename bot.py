@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from zoneinfo import ZoneInfo
 
 import qrcode
-from telethon import TelegramClient
+from telethon import TelegramClient, events
 from telethon.errors import SessionPasswordNeededError
 from telethon.sessions import StringSession
 from telegram import InputMediaPhoto, Update
@@ -65,6 +65,7 @@ DEFAULT_CONFIG = {
     "reply_enabled": True,
     "replied_chats": {},
     "initial_test_done": False,
+    "custom_answers": [],
 }
 
 # Config por usuario
@@ -80,6 +81,22 @@ def _normalize_user_config(cfg):
         base["keywords"] = []
     if not isinstance(base.get("replied_chats"), dict):
         base["replied_chats"] = {}
+    answers = base.get("custom_answers")
+    if not isinstance(answers, list):
+        answers = []
+    clean_answers = []
+    for item in answers:
+        if not isinstance(item, dict):
+            continue
+        trigger = item.get("trigger")
+        response = item.get("response")
+        if not isinstance(trigger, str) or not isinstance(response, str):
+            continue
+        trigger = trigger.strip()
+        response = response.strip()
+        if trigger and response:
+            clean_answers.append({"trigger": trigger, "response": response})
+    base["custom_answers"] = clean_answers
     return base
 
 def _load_users():
@@ -163,6 +180,22 @@ def get_private_user_id(update: Update):
 # ---------- Gestión de clientes por usuario ----------
 client = None
 clients = {}
+custom_answer_listener_clients = {}
+
+def _ensure_custom_answer_handler(user_id, tg):
+    if custom_answer_listener_clients.get(user_id) is tg:
+        return
+    add_handler = getattr(tg, "add_event_handler", None)
+    if not callable(add_handler):
+        return
+    async def _handler(event):
+        await _handle_custom_answer_event(user_id, tg, event)
+    try:
+        add_handler(_handler, events.NewMessage(incoming=True))
+    except Exception as e:
+        print(f"Fallo al activar respuestas personalizadas de {user_id}: {e}")
+        return
+    custom_answer_listener_clients[user_id] = tg
 
 def session_file_for(user_id):
     return os.path.join(SESSION_DIR, f"{user_id}.session")
@@ -194,9 +227,11 @@ async def get_user_client(user_id):
                 await tg.connect()
         except Exception:
             pass
+        _ensure_custom_answer_handler(user_id, tg)
         return tg
     if user_id == MY_CHAT_ID and client is not None:
         clients[MY_CHAT_ID] = client
+        _ensure_custom_answer_handler(MY_CHAT_ID, client)
         return client
     session = load_user_session(user_id)
     if not session:
@@ -215,6 +250,7 @@ async def get_user_client(user_id):
             pass
         return None
     clients[user_id] = tg
+    _ensure_custom_answer_handler(user_id, tg)
     return tg
 
 # Cliente principal (dueño)
@@ -227,9 +263,11 @@ clients[MY_CHAT_ID] = client
 bot_app = Application.builder().token(BOT_TOKEN).build()
 waiting_for_keywords = set()
 waiting_for_reply = set()
+custom_answer_states = {}
 instruction_messages = {}
 task_command_messages = {}
 initial_test_running = set()
+CUSTOM_ANSWER_DELAY = 2
 
 # ---------- Conexión de cuentas de otros usuarios por QR / enlace ----------
 QR_LOGIN_TIMEOUT = 300
@@ -349,6 +387,7 @@ async def qr_login_flow(user_id):
             else:
                 clients[user_id] = tg
                 keep_client = True
+                _ensure_custom_answer_handler(user_id, tg)
                 final_text = (
                     "✅ Cuenta conectada correctamente. Ya puedes usar la respuesta automática "
                     "y el escaneo de palabras clave."
@@ -536,6 +575,164 @@ async def run_initial_test(user_id):
     finally:
         initial_test_running.discard(user_id)
 
+# ---------- Respuestas automáticas personalizadas (/custom_answers) ----------
+def _custom_answers_menu_text():
+    return (
+        "🗂️ Respuestas automáticas personalizadas por palabra clave (chat privado)\n\n"
+        "Esto no es la respuesta automática por inactividad de las 08:00; "
+        "esa se configura con /setreply.\n\n"
+        "¿Qué quieres hacer?\n"
+        "1. ➕ Añadir respuesta personalizada\n"
+        "2. ✏️ Editar respuesta personalizada\n"
+        "3. 🗑️ Eliminar respuesta personalizada\n\n"
+        "Envía 1, 2 o 3. /cancelar para salir."
+    )
+
+def _format_custom_answers_index(answers):
+    return "\n".join(
+        f"{i}. {item.get('trigger', '')}" for i, item in enumerate(answers, 1)
+    )
+
+def _format_custom_answers_config(answers):
+    if not answers:
+        return "ninguna"
+    lineas = []
+    for item in answers[:20]:
+        trigger = " ".join(str(item.get("trigger", "")).split())
+        response = " ".join(str(item.get("response", "")).split())
+        if len(trigger) > 80:
+            trigger = trigger[:77] + "..."
+        if len(response) > 80:
+            response = response[:77] + "..."
+        lineas.append(f"- {trigger} -> {response}")
+    if len(answers) > 20:
+        lineas.append(f"... y {len(answers) - 20} más")
+    return "\n".join(lineas)
+
+async def _ensure_custom_listeners_for_saved_users():
+    uids = {MY_CHAT_ID}
+    try:
+        for uid in _load_users().keys():
+            if str(uid).lstrip("-").isdigit():
+                uids.add(int(uid))
+    except Exception:
+        pass
+    try:
+        for name in os.listdir(SESSION_DIR):
+            if name.endswith(".session"):
+                base = name[:-len(".session")]
+                if base.lstrip("-").isdigit():
+                    uids.add(int(base))
+    except Exception:
+        pass
+    for uid in sorted(uids):
+        try:
+            tg = await get_user_client(uid)
+            if tg is not None:
+                _ensure_custom_answer_handler(uid, tg)
+        except Exception as e:
+            print(f"Fallo al iniciar respuestas personalizadas de {uid}: {e}")
+
+async def _handle_custom_answer_event(user_id, tg, event):
+    try:
+        msg = getattr(event, "message", event)
+        if getattr(msg, "out", False):
+            return
+        if _is_service_message(msg):
+            return
+        is_private = getattr(event, "is_private", None)
+        if is_private is None:
+            is_private = getattr(msg, "is_private", False)
+        if not is_private:
+            return
+
+        chat = None
+        get_chat = getattr(event, "get_chat", None)
+        if callable(get_chat):
+            try:
+                chat = await get_chat()
+            except Exception:
+                chat = None
+        if chat is None:
+            chat = getattr(event, "chat", None)
+        if chat is None:
+            chat = getattr(msg, "chat", None)
+        if chat is not None and (
+            getattr(chat, "bot", False) or getattr(chat, "is_self", False)
+        ):
+            return
+        sender = None
+        get_sender = getattr(event, "get_sender", None)
+        if callable(get_sender):
+            try:
+                sender = await get_sender()
+            except Exception:
+                sender = None
+        if sender is None:
+            sender = getattr(event, "sender", None) or getattr(msg, "sender", None)
+        if sender is not None and (
+            getattr(sender, "bot", False) or getattr(sender, "is_self", False)
+        ):
+            return
+        if getattr(msg, "bot", False) or getattr(msg, "is_self", False):
+            return
+
+        text = (
+            getattr(msg, "text", None)
+            or getattr(msg, "message", None)
+            or getattr(msg, "raw_text", None)
+        )
+        if not text:
+            return
+
+        cfg = load_config(user_id)
+        answers = cfg.get("custom_answers", [])
+        if not isinstance(answers, list) or not answers:
+            return
+        folded = str(text).casefold()
+        response = None
+        for item in answers:
+            if not isinstance(item, dict):
+                continue
+            trigger = str(item.get("trigger", "")).strip()
+            candidate = item.get("response", "")
+            if trigger and candidate and trigger.casefold() in folded:
+                response = candidate
+                break
+        if not response:
+            return
+
+        # Esperar 2 segundos antes de responder.
+        await asyncio.sleep(CUSTOM_ANSWER_DELAY)
+
+        chat_id = getattr(event, "chat_id", None)
+        if chat_id is None and chat is not None:
+            chat_id = getattr(chat, "id", None)
+        if chat_id is None:
+            chat_id = getattr(msg, "chat_id", None)
+        if chat_id is None:
+            return
+        try:
+            await tg.send_message(chat_id, response)
+        except Exception as e:
+            print(f"Fallo al enviar respuesta personalizada de {user_id}: {e}")
+            return
+
+        # Evitar que la respuesta genérica de las 08:00 duplique la respuesta.
+        try:
+            chat_key = str(chat_id)
+
+            def _mark_replied(current):
+                current.setdefault("replied_chats", {})[chat_key] = (
+                    datetime.now(CUBA_TZ).isoformat()
+                )
+
+            update_user_config(user_id, _mark_replied)
+        except Exception as e:
+            print(f"Fallo al guardar respuesta personalizada de {user_id}: {e}")
+    except Exception as e:
+        print(f"Fallo en respuesta personalizada de {user_id}: {e}")
+
 # ---------- Comandos ----------
 async def _reply(update, text):
     msg = await update.message.reply_text(text)
@@ -591,6 +788,12 @@ async def _delete_instruction_message(user_id):
         return
     await _delete_chat_message(user_id, msg.message_id)
 
+async def _set_instruction(update, user_id, text):
+    await _delete_instruction_message(user_id)
+    msg = await _reply(update, text)
+    instruction_messages[user_id] = msg
+    return msg
+
 async def cmd_test(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = get_private_user_id(update)
     if user_id is None:
@@ -616,9 +819,11 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     get_user_config(user_id)
     comandos = [
         "/config - ver tu configuración",
-        "/setreply - cambiar la respuesta automática",
+        "/setreply - cambiar la respuesta automática por inactividad (08:00)",
+        "/custom_answers - configurar respuestas automáticas personalizadas por palabra clave (chat privado)",
         "/setkw - configurar palabras clave",
         "/top10 - Ver top 10 chats privados sin leer",
+        "/help - ver un resumen de los comandos",
         "/cancelar - cancelar lo que estés configurando",
     ]
     if user_id == MY_CHAT_ID:
@@ -648,6 +853,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     waiting_for_keywords.discard(user_id)
     waiting_for_reply.discard(user_id)
+    custom_answer_states.pop(user_id, None)
     await _delete_instruction_message(user_id)
     task_command_messages.pop(user_id, None)
     # Guardar explícitamente el /start y la bienvenida para borrarlos al cancelar el QR.
@@ -709,6 +915,7 @@ async def cmd_setkw(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     get_user_config(user_id)
     waiting_for_reply.discard(user_id)
+    custom_answer_states.pop(user_id, None)
     waiting_for_keywords.add(user_id)
     await _delete_instruction_message(user_id)
     msg = await _reply(update, 
@@ -720,6 +927,207 @@ async def cmd_setkw(update: Update, context: ContextTypes.DEFAULT_TYPE):
     instruction_messages[user_id] = msg
     task_command_messages[user_id] = getattr(update.message, "message_id", None)
 
+async def cmd_custom_answers(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = get_private_user_id(update)
+    if user_id is None:
+        return
+    if await _pending_login_guard(update, user_id):
+        return
+    if await _require_connected_guard(update, user_id):
+        return
+    get_user_config(user_id)
+    waiting_for_keywords.discard(user_id)
+    waiting_for_reply.discard(user_id)
+    await _delete_instruction_message(user_id)
+    custom_answer_states[user_id] = {"step": "menu"}
+    msg = await _reply(update, _custom_answers_menu_text())
+    instruction_messages[user_id] = msg
+    task_command_messages[user_id] = getattr(update.message, "message_id", None)
+
+def _find_custom_answer(answers, trigger):
+    target = str(trigger).strip().casefold()
+    for i, item in enumerate(answers):
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("trigger", "")).strip().casefold() == target:
+            return i
+    return None
+
+def _parse_custom_answer_choice(text, count):
+    if not text.isdigit():
+        return None
+    idx = int(text) - 1
+    if 0 <= idx < count:
+        return idx
+    return None
+
+async def _handle_custom_answer_message(update, user_id):
+    state = custom_answer_states.get(user_id)
+    if state is None:
+        return
+    raw = getattr(update.message, "text", "") or ""
+    text = raw.strip()
+    step = state.get("step")
+    if not text:
+        await _reply(update, "❌ El texto no puede estar vacío. Intenta de nuevo o /cancelar.")
+        return
+
+    if step == "menu":
+        if text == "1":
+            state["step"] = "add_trigger"
+            state.pop("trigger", None)
+            await _set_instruction(
+                update,
+                user_id,
+                "➕ Añadir respuesta personalizada\n\n"
+                "Envía el parámetro: la cadena de texto que se buscará en los mensajes privados entrantes.\n"
+                "- Envía /cancelar para salir.",
+            )
+        elif text == "2":
+            answers = load_config(user_id).get("custom_answers", [])
+            if not answers:
+                await _reply(update, "❌ No hay respuestas personalizadas para editar.")
+                return
+            state["step"] = "edit_select"
+            await _set_instruction(
+                update,
+                user_id,
+                "✏️ Editar respuesta personalizada\n\n"
+                "Parámetros configurados:\n"
+                + _format_custom_answers_index(answers)
+                + "\n\nEnvía el número del parámetro a editar. /cancelar para salir.",
+            )
+        elif text == "3":
+            answers = load_config(user_id).get("custom_answers", [])
+            if not answers:
+                await _reply(update, "❌ No hay respuestas personalizadas para eliminar.")
+                return
+            state["step"] = "delete_select"
+            await _set_instruction(
+                update,
+                user_id,
+                "🗑️ Eliminar respuesta personalizada\n\n"
+                "Parámetros configurados:\n"
+                + _format_custom_answers_index(answers)
+                + "\n\nEnvía el número del parámetro a eliminar. /cancelar para salir.",
+            )
+        else:
+            await _reply(update, "❌ Opción inválida. Envía 1, 2 o 3, o /cancelar para salir.")
+        return
+
+    if step == "add_trigger":
+        trigger = text
+        if len(trigger) > 200:
+            await _reply(update, "❌ El parámetro es demasiado largo (máximo 200 caracteres). Intenta de nuevo o /cancelar.")
+            return
+        answers = load_config(user_id).get("custom_answers", [])
+        if _find_custom_answer(answers, trigger) is not None:
+            await _reply(
+                update,
+                "❌ Ya existe una respuesta personalizada para ese parámetro. "
+                "Usa la opción 2 (Editar) o envía otro parámetro.",
+            )
+            return
+        state["trigger"] = trigger
+        state["step"] = "add_response"
+        await _set_instruction(
+            update,
+            user_id,
+            "➕ Añadir respuesta personalizada\n\n"
+            f"Parámetro: {trigger}\n\n"
+            "Envía la respuesta automática que se enviará cuando un mensaje privado contenga ese parámetro.\n"
+            "- Envía /cancelar para salir.",
+        )
+        return
+
+    if step == "add_response":
+        response = text
+        if len(response) > 4000:
+            await _reply(update, "❌ La respuesta es demasiado larga (máximo 4000 caracteres). Intenta de nuevo o /cancelar.")
+            return
+        trigger = str(state.get("trigger", "")).strip()
+        if not trigger:
+            custom_answer_states.pop(user_id, None)
+            instruction_messages.pop(user_id, None)
+            task_command_messages.pop(user_id, None)
+            await _reply(update, "❌ Se perdió el parámetro. Envía /custom_answers para empezar de nuevo.")
+            return
+
+        def _add(current):
+            current.setdefault("custom_answers", []).append(
+                {"trigger": trigger, "response": response}
+            )
+
+        update_user_config(user_id, _add)
+        custom_answer_states.pop(user_id, None)
+        instruction_messages.pop(user_id, None)
+        task_command_messages.pop(user_id, None)
+        await _reply(update, f'✅ Respuesta personalizada añadida para "{trigger}".')
+        return
+
+    if step == "edit_select":
+        answers = load_config(user_id).get("custom_answers", [])
+        idx = _parse_custom_answer_choice(text, len(answers))
+        if idx is None:
+            await _reply(update, "❌ Número inválido. Envía el número de un parámetro de la lista o /cancelar.")
+            return
+        trigger = str(answers[idx].get("trigger", ""))
+        state["trigger"] = trigger
+        state["step"] = "edit_response"
+        await _set_instruction(
+            update,
+            user_id,
+            "✏️ Editar respuesta personalizada\n\n"
+            f"Parámetro: {trigger}\n"
+            f"Respuesta actual: {answers[idx].get('response', '')}\n\n"
+            "Envía la nueva respuesta. /cancelar para salir.",
+        )
+        return
+
+    if step == "edit_response":
+        response = text
+        if len(response) > 4000:
+            await _reply(update, "❌ La respuesta es demasiado larga (máximo 4000 caracteres). Intenta de nuevo o /cancelar.")
+            return
+        trigger = str(state.get("trigger", ""))
+        cfg = load_config(user_id)
+        answers = cfg.get("custom_answers", [])
+        idx = _find_custom_answer(answers, trigger)
+        if idx is None:
+            custom_answer_states.pop(user_id, None)
+            instruction_messages.pop(user_id, None)
+            task_command_messages.pop(user_id, None)
+            await _reply(update, "❌ Ese parámetro ya no existe. Envía /custom_answers para empezar de nuevo.")
+            return
+        answers[idx]["response"] = response
+        cfg["custom_answers"] = answers
+        save_config(cfg, user_id)
+        custom_answer_states.pop(user_id, None)
+        instruction_messages.pop(user_id, None)
+        task_command_messages.pop(user_id, None)
+        await _reply(update, f'✅ Respuesta actualizada para "{trigger}".')
+        return
+
+    if step == "delete_select":
+        cfg = load_config(user_id)
+        answers = cfg.get("custom_answers", [])
+        idx = _parse_custom_answer_choice(text, len(answers))
+        if idx is None:
+            await _reply(update, "❌ Número inválido. Envía el número de un parámetro de la lista o /cancelar.")
+            return
+        removed = answers.pop(idx)
+        cfg["custom_answers"] = answers
+        save_config(cfg, user_id)
+        custom_answer_states.pop(user_id, None)
+        instruction_messages.pop(user_id, None)
+        task_command_messages.pop(user_id, None)
+        await _reply(update, f'🗑️ Respuesta eliminada para "{removed.get("trigger", "")}".')
+        return
+
+    custom_answer_states.pop(user_id, None)
+    instruction_messages.pop(user_id, None)
+    task_command_messages.pop(user_id, None)
+
 async def cmd_cancelar(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = get_private_user_id(update)
     if user_id is None:
@@ -727,9 +1135,15 @@ async def cmd_cancelar(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await _delete_chat_message(user_id, getattr(update.message, "message_id", None))
     tarea = qr_login_tasks.get(user_id)
     qr_pending = tarea is not None and not tarea.done()
-    if user_id in waiting_for_keywords or user_id in waiting_for_reply or qr_pending:
+    if (
+        user_id in waiting_for_keywords
+        or user_id in waiting_for_reply
+        or user_id in custom_answer_states
+        or qr_pending
+    ):
         waiting_for_keywords.discard(user_id)
         waiting_for_reply.discard(user_id)
+        custom_answer_states.pop(user_id, None)
         if qr_pending:
             # Cancelar el login QR vacía todo el chat.
             task_command_messages.pop(user_id, None)
@@ -755,6 +1169,9 @@ async def handle_keywords_message(update: Update, context: ContextTypes.DEFAULT_
     if user_id is None:
         return
     if await _pending_login_guard(update, user_id):
+        return
+    if user_id in custom_answer_states:
+        await _handle_custom_answer_message(update, user_id)
         return
     if user_id in waiting_for_reply:
         new_text = update.message.text.strip()
@@ -798,6 +1215,7 @@ async def cmd_setreply(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if await _require_connected_guard(update, user_id):
         return
     get_user_config(user_id)
+    custom_answer_states.pop(user_id, None)
     if context.args:
         waiting_for_reply.discard(user_id)
         waiting_for_keywords.discard(user_id)
@@ -829,19 +1247,52 @@ async def cmd_config(update: Update, context: ContextTypes.DEFAULT_TYPE):
     cfg = load_config(user_id)
     kws = cfg.get("keywords", [])
     kw_txt = "\n".join(f"- {k}" for k in kws) if kws else "ninguno"
+    answers = cfg.get("custom_answers", [])
+    answers_txt = _format_custom_answers_config(answers)
     texto = (
         "⚙️ Tu configuración\n\n"
-        f"Respuesta automática:\n{cfg.get('auto_reply_text', '')}\n\n"
+        f"Respuesta automática por inactividad (08:00):\n{cfg.get('auto_reply_text', '')}\n\n"
+        "Respuestas automáticas personalizadas por palabra clave (chat privado):\n"
+        f"{answers_txt}\n\n"
         f"Parámetros de búsqueda:\n{kw_txt}"
     )
     await _reply(update, texto)
 
+def _help_text(user_id):
+    lineas = [
+        "📖 Ayuda de Lucas-bot",
+        "",
+        "/start - Iniciar el bot y conectar tu cuenta de Telegram.",
+        "/help - Mostrar este resumen de los comandos.",
+        "/config - Ver tu configuración actual.",
+        "/setreply - Cambiar la respuesta automática por inactividad (08:00) que se envía a chats privados con mensajes sin leer de 5 días o más.",
+        "/custom_answers - Añadir, editar o eliminar respuestas automáticas personalizadas por palabra clave en chats privados (se responden 2 segundos después del mensaje).",
+        "/setkw - Configurar las palabras clave que se buscan en grupos y canales (máximo 5).",
+        "/top10 - Ver los 10 chats privados con mensajes sin leer más antiguos (de los últimos 30 días).",
+        "/cancelar - Cancelar la configuración en curso o la conexión por QR.",
+    ]
+    if user_id == MY_CHAT_ID:
+        lineas.append("/test - Probar ahora todas las funciones (solo admin).")
+    return "\n".join(lineas)
+
+async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = get_private_user_id(update)
+    if user_id is None:
+        return
+    if await _pending_login_guard(update, user_id):
+        return
+    if await _require_connected_guard(update, user_id):
+        return
+    await _reply(update, _help_text(user_id))
+
 bot_app.add_handler(CommandHandler("start", cmd_start))
 bot_app.add_handler(CommandHandler("top10", cmd_top10))
 bot_app.add_handler(CommandHandler("setkw", cmd_setkw))
+bot_app.add_handler(CommandHandler("custom_answers", cmd_custom_answers))
 bot_app.add_handler(CommandHandler("cancelar", cmd_cancelar))
 bot_app.add_handler(CommandHandler("setreply", cmd_setreply))
 bot_app.add_handler(CommandHandler("config", cmd_config))
+bot_app.add_handler(CommandHandler("help", cmd_help))
 bot_app.add_handler(CommandHandler("test", cmd_test))
 bot_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_keywords_message))
 
@@ -849,9 +1300,11 @@ async def configure_bot_commands(bot):
     from telegram import BotCommand, BotCommandScopeChat
     comandos_base = [
         ("config", "Ver tu configuración"),
-        ("setreply", "Cambiar el texto de la respuesta automática"),
+        ("setreply", "Cambiar respuesta automática por inactividad (08:00)"),
+        ("custom_answers", "Configurar respuestas personalizadas por palabra clave (chat privado)"),
         ("setkw", "Configurar palabras clave"),
         ("top10", "Ver top 10 chats privados sin leer"),
+        ("help", "Ver un resumen de los comandos"),
     ]
     default_commands = [BotCommand(c, d) for c, d in comandos_base]
     await bot.set_my_commands(default_commands)
@@ -894,6 +1347,7 @@ async def main():
     else:
         await client.start(phone=PHONE)
     print("Telethon conectado.")
+    await _ensure_custom_listeners_for_saved_users()
     cfg = load_config(MY_CHAT_ID)
     kw_txt = cfg.get("keywords", [])
     await bot_app.initialize()
