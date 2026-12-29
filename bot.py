@@ -859,16 +859,16 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     get_user_config(user_id)
     comandos = [
-        "/config - ver tu configuración",
-        "/setreply - cambiar la respuesta automática por inactividad (08:00)",
-        "/custom_answers - configurar respuestas automáticas personalizadas por palabra clave (chat privado)",
-        "/setkw - configurar palabras clave",
+        "/config - Ver tu configuración",
+        "/setreply - Cambiar la respuesta automática por inactividad (08:00)",
+        "/custom_answers - Configurar respuestas automáticas personalizadas por palabra clave (chat privado)",
+        "/setkw - Configurar parámetros para notificación diaria",
         "/top10 - Ver top 10 chats privados sin leer",
-        "/help - ver un resumen de los comandos",
-        "/cancelar - cancelar lo que estés configurando",
+        "/help - Ver un resumen de los comandos",
+        "/cancelar - Cancelar lo que estés configurando",
     ]
     if user_id == MY_CHAT_ID:
-        comandos.append("/test - probar ahora todas las funciones")
+        comandos.append("/test - Probar ahora todas las funciones")
     texto = (
         "Bienvenido a Lucas-bot\n\n"
         "Comandos disponibles:\n"
@@ -1396,7 +1396,7 @@ def _help_text(user_id):
         "/config - Ver tu configuración actual.",
         "/setreply - Cambiar la respuesta automática por inactividad (08:00) que se envía a chats privados con mensajes sin leer de 5 días o más.",
         "/custom_answers - Añadir, editar o eliminar respuestas automáticas personalizadas por palabra clave en chats privados.",
-        "/setkw - Configurar las palabras clave que se buscan en grupos y canales (máximo 5).",
+        "/setkw - Configurar los parámetros que se buscarán en grupos y canales para la notificación diaria (máximo 5).",
         "/top10 - Ver los 10 chats privados con mensajes sin leer más antiguos (de los últimos 30 días).",
         "/cancelar - Cancelar la configuración actual.",
     ]
@@ -1432,7 +1432,7 @@ async def configure_bot_commands(bot):
         ("config", "Ver tu configuración"),
         ("setreply", "Cambiar respuesta automática por inactividad (08:00)"),
         ("custom_answers", "Configurar respuestas personalizadas por palabra clave (chat privado)"),
-        ("setkw", "notificacion diaria de coincidencias en mensajes de grupos y canales por parametros de busqueda"),
+        ("setkw", "Configurar parámetros para notificación diaria"),
         ("top10", "Ver top 10 chats privados sin leer"),
         ("help", "Ver un resumen de los comandos"),
     ]
