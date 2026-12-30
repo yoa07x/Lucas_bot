@@ -263,6 +263,8 @@ clients[MY_CHAT_ID] = client
 bot_app = Application.builder().token(BOT_TOKEN).build()
 waiting_for_keywords = set()
 waiting_for_reply = set()
+waiting_for_admin_message = set()
+ADMIN_MESSAGE_DELAY = 0.3
 custom_answer_states = {}
 instruction_messages = {}
 task_command_messages = {}
@@ -835,10 +837,120 @@ async def _set_instruction(update, user_id, text):
     instruction_messages[user_id] = msg
     return msg
 
+# ---------- Comandos solo para admin ----------
+async def _connected_user_ids():
+    connected = set()
+    try:
+        names = os.listdir(SESSION_DIR)
+    except Exception:
+        names = []
+    for name in names:
+        if not name.endswith(".session"):
+            continue
+        base = name[:-len(".session")]
+        if not base.isdigit():
+            continue
+        uid = int(base)
+        if uid == MY_CHAT_ID:
+            continue
+        if not load_user_session(uid):
+            continue
+        try:
+            tg = await get_user_client(uid)
+        except Exception as e:
+            print(f"Fallo al comprobar la sesión de {uid}: {e}")
+            continue
+        if tg is None:
+            continue
+        check = getattr(tg, "is_user_authorized", None)
+        if callable(check):
+            try:
+                if not await check():
+                    continue
+            except Exception as e:
+                print(f"Fallo al verificar la autorización de {uid}: {e}")
+                continue
+        connected.add(uid)
+    return sorted(connected)
+
+def _admin_message_prompt(warning=None):
+    lineas = ["📣 Enviar mensaje del admin", ""]
+    if warning:
+        lineas.extend([warning, ""])
+    lineas.extend([
+        "Envía el mensaje que se enviará a todos los usuarios conectados.",
+        "- Puedes escribir varias líneas.",
+        "- Envía /cancelar para salir.",
+    ])
+    return "\n".join(lineas)
+
+async def _cancel_admin_message_flow(user_id):
+    if user_id not in waiting_for_admin_message:
+        return
+    waiting_for_admin_message.discard(user_id)
+    await _delete_instruction_message(user_id)
+    await _delete_chat_message(user_id, task_command_messages.pop(user_id, None))
+
+async def _handle_admin_message(update, user_id):
+    await _delete_chat_message(user_id, getattr(update.message, "message_id", None))
+    message_text = (getattr(update.message, "text", "") or "").strip()
+    if not message_text:
+        await _edit_custom_guide(
+            user_id,
+            _admin_message_prompt(
+                "❌ El mensaje no puede estar vacío. Intenta de nuevo o /cancelar."
+            ),
+        )
+        return
+    waiting_for_admin_message.discard(user_id)
+    recipients = await _connected_user_ids()
+    outgoing = f"Mensaje del admin:\n{message_text}"
+    total = len(recipients)
+    for i, uid in enumerate(recipients):
+        try:
+            await bot_app.bot.send_message(chat_id=uid, text=outgoing)
+        except Exception as e:
+            print(f"Fallo al enviar el mensaje del admin a {uid}: {e}")
+        if i < total - 1:
+            await asyncio.sleep(ADMIN_MESSAGE_DELAY)
+    await _delete_instruction_message(user_id)
+    await _delete_chat_message(user_id, task_command_messages.pop(user_id, None))
+    await _send_tracked(user_id, "✅ Envío completado.")
+
+async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = get_private_user_id(update)
+    if user_id is None:
+        return
+    await _cancel_admin_message_flow(user_id)
+    if user_id != MY_CHAT_ID:
+        await _reply(update, "❌ Solo el admin tiene acceso a este comando.")
+        return
+    uids = await _connected_user_ids()
+    await _reply(update, f"👥 Usuarios conectados: {len(uids)}")
+
+async def cmd_mensaje(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = get_private_user_id(update)
+    if user_id is None:
+        return
+    await _cancel_admin_message_flow(user_id)
+    if user_id != MY_CHAT_ID:
+        await _reply(update, "❌ Solo el admin tiene acceso a este comando.")
+        return
+    waiting_for_keywords.discard(user_id)
+    waiting_for_reply.discard(user_id)
+    custom_answer_states.pop(user_id, None)
+    await _delete_instruction_message(user_id)
+    await _delete_chat_message(user_id, task_command_messages.pop(user_id, None))
+    waiting_for_admin_message.add(user_id)
+    msg = await _reply(update, _admin_message_prompt())
+    instruction_messages[user_id] = msg
+    task_command_messages[user_id] = getattr(update.message, "message_id", None)
+
 async def cmd_test(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = get_private_user_id(update)
     if user_id is None:
         return
+    await _cancel_admin_message_flow(user_id)
     if user_id != MY_CHAT_ID:
         await _reply(update, "❌ Solo el admin tiene acceso a este comando.")
         return
@@ -857,6 +969,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = get_private_user_id(update)
     if user_id is None:
         return
+    await _cancel_admin_message_flow(user_id)
     get_user_config(user_id)
     comandos = [
         "/config - Ver tu configuración",
@@ -869,6 +982,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ]
     if user_id == MY_CHAT_ID:
         comandos.append("/test - Probar ahora todas las funciones")
+        comandos.append("/stats - Ver cuántos usuarios tienen su cuenta conectada")
+        comandos.append("/mensaje - Enviar un mensaje a todos los usuarios conectados")
     texto = (
         "Bienvenido a Lucas-bot\n\n"
         "Comandos disponibles:\n"
@@ -907,6 +1022,7 @@ async def cmd_top10(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = get_private_user_id(update)
     if user_id is None:
         return
+    await _cancel_admin_message_flow(user_id)
     if await _pending_login_guard(update, user_id):
         return
     if await _require_connected_guard(update, user_id):
@@ -950,6 +1066,7 @@ async def cmd_setkw(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = get_private_user_id(update)
     if user_id is None:
         return
+    await _cancel_admin_message_flow(user_id)
     if await _pending_login_guard(update, user_id):
         return
     if await _require_connected_guard(update, user_id):
@@ -972,6 +1089,7 @@ async def cmd_custom_answers(update: Update, context: ContextTypes.DEFAULT_TYPE)
     user_id = get_private_user_id(update)
     if user_id is None:
         return
+    await _cancel_admin_message_flow(user_id)
     if await _pending_login_guard(update, user_id):
         return
     if await _require_connected_guard(update, user_id):
@@ -1267,11 +1385,13 @@ async def cmd_cancelar(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if (
         user_id in waiting_for_keywords
         or user_id in waiting_for_reply
+        or user_id in waiting_for_admin_message
         or user_id in custom_answer_states
         or qr_pending
     ):
         waiting_for_keywords.discard(user_id)
         waiting_for_reply.discard(user_id)
+        waiting_for_admin_message.discard(user_id)
         custom_answer_states.pop(user_id, None)
         if qr_pending:
             # Cancelar el login QR vacía todo el chat.
@@ -1298,6 +1418,9 @@ async def handle_keywords_message(update: Update, context: ContextTypes.DEFAULT_
     if user_id is None:
         return
     if await _pending_login_guard(update, user_id):
+        return
+    if user_id in waiting_for_admin_message:
+        await _handle_admin_message(update, user_id)
         return
     if user_id in custom_answer_states:
         await _handle_custom_answer_message(update, user_id)
@@ -1339,6 +1462,7 @@ async def cmd_setreply(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = get_private_user_id(update)
     if user_id is None:
         return
+    await _cancel_admin_message_flow(user_id)
     if await _pending_login_guard(update, user_id):
         return
     if await _require_connected_guard(update, user_id):
@@ -1369,6 +1493,7 @@ async def cmd_config(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = get_private_user_id(update)
     if user_id is None:
         return
+    await _cancel_admin_message_flow(user_id)
     if await _pending_login_guard(update, user_id):
         return
     if await _require_connected_guard(update, user_id):
@@ -1402,12 +1527,15 @@ def _help_text(user_id):
     ]
     if user_id == MY_CHAT_ID:
         lineas.append("/test - Probar ahora todas las funciones.")
+        lineas.append("/stats - Ver cuántos usuarios tienen su cuenta conectada.")
+        lineas.append("/mensaje - Enviar un mensaje a todos los usuarios conectados.")
     return "\n".join(lineas)
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = get_private_user_id(update)
     if user_id is None:
         return
+    await _cancel_admin_message_flow(user_id)
     if await _pending_login_guard(update, user_id):
         return
     if await _require_connected_guard(update, user_id):
@@ -1423,6 +1551,8 @@ bot_app.add_handler(CommandHandler("setreply", cmd_setreply))
 bot_app.add_handler(CommandHandler("config", cmd_config))
 bot_app.add_handler(CommandHandler("help", cmd_help))
 bot_app.add_handler(CommandHandler("test", cmd_test))
+bot_app.add_handler(CommandHandler("stats", cmd_stats))
+bot_app.add_handler(CommandHandler("mensaje", cmd_mensaje))
 bot_app.add_handler(CallbackQueryHandler(handle_custom_answer_callback, pattern=r"^ca:"))
 bot_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_keywords_message))
 
@@ -1440,6 +1570,8 @@ async def configure_bot_commands(bot):
     await bot.set_my_commands(default_commands)
     admin_commands = default_commands + [
         BotCommand("test", "Probar ahora todas las funciones"),
+        BotCommand("stats", "Ver cuántos usuarios tienen su cuenta conectada"),
+        BotCommand("mensaje", "Enviar un mensaje a todos los usuarios conectados"),
     ]
     await bot.set_my_commands(admin_commands, scope=BotCommandScopeChat(chat_id=MY_CHAT_ID))
 
