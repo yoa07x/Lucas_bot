@@ -394,8 +394,7 @@ async def qr_login_flow(user_id):
                 keep_client = True
                 _ensure_custom_answer_handler(user_id, tg)
                 final_text = (
-                    "✅ Cuenta conectada correctamente. Ya puedes usar la respuesta automática "
-                    "y el escaneo de palabras clave."
+                    "✅ Cuenta conectada correctamente. Ya puedes usar todas las funciones."
                 )
     except asyncio.CancelledError:
         raise
